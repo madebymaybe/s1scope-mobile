@@ -1,5 +1,6 @@
 package com.s1scope.mobile.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -9,11 +10,10 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.s1scope.mobile.AppViewModel
 
-enum class AppScreen { CONNECT, TELEMETRY, HISTORY, RIDE_DETAIL, RELAY }
-
 @Composable
 fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
     var screen by rememberSaveable { mutableStateOf(AppScreen.CONNECT) }
+    val backDestination = backTarget(screen, viewModel.isConnected)
 
     // Connecting enters the live screen; losing the connection returns to it.
     LaunchedEffect(viewModel.isConnected) {
@@ -23,6 +23,16 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
             screen = AppScreen.CONNECT
         }
     }
+
+    // One back path for the hardware/system button and the on-screen Back
+    // buttons, driven by the same state machine. At home the handler is
+    // disabled so the system closes the app.
+    fun navigateBack() {
+        if (screen == AppScreen.RIDE_DETAIL) viewModel.closeRideDetail()
+        screen = backTarget(screen, viewModel.isConnected) ?: return
+    }
+
+    BackHandler(enabled = backDestination != null) { navigateBack() }
 
     when (screen) {
         AppScreen.CONNECT -> ConnectionScreen(
@@ -38,9 +48,7 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
 
         AppScreen.HISTORY -> HistoryScreen(
             viewModel = viewModel,
-            onBack = {
-                screen = if (viewModel.isConnected) AppScreen.TELEMETRY else AppScreen.CONNECT
-            },
+            onBack = { navigateBack() },
             onOpenRide = { ride ->
                 viewModel.openRide(ride)
                 screen = AppScreen.RIDE_DETAIL
@@ -49,15 +57,12 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
 
         AppScreen.RIDE_DETAIL -> RideDetailScreen(
             viewModel = viewModel,
-            onBack = {
-                viewModel.closeRideDetail()
-                screen = AppScreen.HISTORY
-            },
+            onBack = { navigateBack() },
         )
 
         AppScreen.RELAY -> RelayScreen(
             viewModel = viewModel,
-            onBack = { screen = AppScreen.CONNECT },
+            onBack = { navigateBack() },
         )
     }
 }

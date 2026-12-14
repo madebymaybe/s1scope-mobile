@@ -13,6 +13,7 @@ data class StateParseResult(
     val state: ScooterState,
     val presentFieldCount: Int,
     val unknownKeys: List<String>,
+    val batteryHealth: BatteryHealth.Reading,
 )
 
 /**
@@ -36,6 +37,7 @@ object StateParser {
         } catch (error: JSONException) {
             throw StateParseException("State response is not valid JSON", error)
         }
+        val batteryHealth = BatteryHealth.resolve(healthCandidates(obj))
         val state = ScooterState(
             connected = obj.optBoolean("connected", false),
             appVersion = obj.stringOrNull("app_version"),
@@ -51,7 +53,7 @@ object StateParser {
             lastVehicleFrameAt = obj.stringOrNull("last_vehicle_frame_at"),
             batteryPercent = obj.doubleOrNull("battery_percent"),
             batteryPercentSource = obj.stringOrNull("battery_percent_source"),
-            batteryHealthPercent = obj.doubleOrNull("battery_health_percent"),
+            batteryHealthPercent = batteryHealth.percent,
             rangeKm = obj.doubleOrNull("range_km"),
             rangeEcoKm = obj.doubleOrNull("range_eco_km"),
             rangeSportKm = obj.doubleOrNull("range_sport_km"),
@@ -99,10 +101,37 @@ object StateParser {
             state = state,
             presentFieldCount = keys.count { !obj.isNull(it) },
             unknownKeys = keys.filter { it !in KNOWN_KEYS }.sorted(),
+            batteryHealth = batteryHealth,
         )
     }
 
+    /**
+     * Raw health values from every field that may carry them: the dedicated
+     * field plus any "health"/"SOH"-named entry in the per-source map. The
+     * values are passed through untouched so [BatteryHealth] can sanitise
+     * them and the poll log can show what the BMS actually said.
+     */
+    private fun healthCandidates(obj: JSONObject): List<Pair<String, Any?>> = buildList {
+        add("battery_health_percent" to obj.rawOrNull("battery_health_percent"))
+        val soc = obj.optJSONObject("soc_last_values") ?: return@buildList
+        val names = soc.keys()
+        while (names.hasNext()) {
+            val name = names.next()
+            if (!soc.isNull(name) && isHealthKey(name)) {
+                add("soc_last_values.$name" to soc.opt(name))
+            }
+        }
+    }
+
+    private fun isHealthKey(key: String): Boolean {
+        val normalized = key.lowercase().filter { it.isLetterOrDigit() }
+        return "health" in normalized || "soh" in normalized
+    }
+
     private fun JSONObject.present(key: String): Boolean = has(key) && !isNull(key)
+
+    /** The raw JSON value (number, string, …) or null when absent. */
+    private fun JSONObject.rawOrNull(key: String): Any? = if (present(key)) opt(key) else null
 
     private fun JSONObject.stringOrNull(key: String): String? =
         if (present(key)) optString(key).takeIf { it.isNotEmpty() } else null

@@ -95,6 +95,84 @@ class StateParserTest {
         }
     }
 
+    @Test
+    fun `absent battery health is not reported`() {
+        val result = StateParser.parseDetailed("""{"connected": true}""")
+
+        assertNull(result.state.batteryHealthPercent)
+        assertEquals("absent", result.batteryHealth.reason)
+    }
+
+    @Test
+    fun `zero battery health is a sentinel, not zero percent`() {
+        val result = StateParser.parseDetailed(
+            """{"connected": true, "battery_health_percent": 0}""",
+        )
+
+        assertNull(result.state.batteryHealthPercent)
+        assertEquals("invalid", result.batteryHealth.reason)
+        assertEquals(listOf("battery_health_percent=0"), result.batteryHealth.rawValues)
+    }
+
+    @Test
+    fun `garbage battery health is not reported`() {
+        listOf("\"garbage\"", "\"\"", "-5", "250").forEach { raw ->
+            val result = StateParser.parseDetailed(
+                """{"connected": true, "battery_health_percent": $raw}""",
+            )
+            assertNull("raw $raw", result.state.batteryHealthPercent)
+            assertEquals("raw $raw", "invalid", result.batteryHealth.reason)
+        }
+    }
+
+    @Test
+    fun `a null battery health field is treated as absent`() {
+        val result = StateParser.parseDetailed(
+            """{"connected": true, "battery_health_percent": null}""",
+        )
+
+        assertNull(result.state.batteryHealthPercent)
+        assertEquals("absent", result.batteryHealth.reason)
+    }
+
+    @Test
+    fun `a plausible battery health is kept`() {
+        val result = StateParser.parseDetailed(
+            """{"connected": true, "battery_health_percent": 97.5}""",
+        )
+
+        assertEquals(97.5, result.state.batteryHealthPercent!!, 0.0)
+        assertEquals("ok", result.batteryHealth.reason)
+    }
+
+    @Test
+    fun `disagreeing battery health sources are shown as unknown`() {
+        val result = StateParser.parseDetailed(
+            """
+            {"connected": true,
+             "battery_health_percent": 60,
+             "soc_last_values": {"BMS_Health": 90, "Display_SoC": 82}}
+            """.trimIndent(),
+        )
+
+        assertNull(result.state.batteryHealthPercent)
+        assertEquals("sources disagree", result.batteryHealth.reason)
+        assertTrue(result.batteryHealth.rawValues.any { it.startsWith("soc_last_values.BMS_Health=") })
+    }
+
+    @Test
+    fun `agreeing battery health sources keep the value`() {
+        val result = StateParser.parseDetailed(
+            """
+            {"connected": true,
+             "battery_health_percent": 91.0,
+             "soc_last_values": {"BMS_Health": 91.4}}
+            """.trimIndent(),
+        )
+
+        assertEquals(91.0, result.state.batteryHealthPercent!!, 1e-9)
+    }
+
     private companion object {
         val FULL_STATE = """
             {

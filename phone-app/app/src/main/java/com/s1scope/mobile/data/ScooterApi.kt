@@ -88,6 +88,16 @@ class ScooterApi(
                     try {
                         val parsed = StateParser.parseDetailed(http.body)
                         val state = parsed.state
+                        val health = parsed.batteryHealth
+                        // Raw health values (numbers, no secrets) so a flapping
+                        // BMS can be diagnosed from an exported log.
+                        if (health.rawValues.isNotEmpty()) {
+                            AppLog.d(
+                                TAG,
+                                "battery health raw=${health.rawValues} " +
+                                    "-> ${health.percent ?: "not reported"} (${health.reason})",
+                            )
+                        }
                         AppLog.d(
                             TAG,
                             "state ok fields=${parsed.presentFieldCount} " +

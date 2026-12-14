@@ -115,4 +115,48 @@ class RideRecorderTest {
         assertEquals(1, stats.rejectedOdometerJumps)
         assertEquals(0, stats.acceptedOdometerSegments)
     }
+
+    @Test
+    fun `alternating odometer precision neither starts a parked ride nor adds distance`() {
+        val recorder = RideRecorder(RideRecorderConfig(idleTimeoutMs = 60_000))
+        var at = 0L
+        repeat(10) { index ->
+            assertTrue(
+                actions(recorder, at, 0.0, if (index % 2 == 0) 15_646.944 else 15_646.0)
+                    .isEmpty(),
+            )
+            at += 2_000
+        }
+        assertFalse(recorder.isActive)
+
+        // A moving ride that then parks: the alternating readings are one
+        // odometer, so they add no distance.
+        actions(recorder, at, 6.0, 15_646.944)
+        at += 2_000
+        repeat(10) { index ->
+            actions(recorder, at, 0.0, if (index % 2 == 0) 15_646.0 else 15_646.944)
+            at += 2_000
+        }
+        recorder.onDisconnected(at)
+
+        assertEquals(0.0, recorder.stats().distanceKm, 0.0)
+    }
+
+    @Test
+    fun `alternating odometer precision keeps real distance in a moving ride`() {
+        val recorder = RideRecorder(RideRecorderConfig(idleTimeoutMs = 60_000))
+        actions(recorder, 0, 6.0, 15_646.944)
+        var at = 2_000L
+        repeat(20) { index ->
+            val fine = 15_646.944 + 0.01 * (index + 1)
+            val coarse = 15_646.0 + 0.01 * (index + 1)
+            actions(recorder, at, 20.0, if (index % 2 == 0) coarse else fine)
+            at += 2_000
+        }
+        recorder.onDisconnected(at)
+
+        val stats = recorder.stats()
+        assertTrue("distance was ${stats.distanceKm}", stats.distanceKm >= 0.15)
+        assertTrue("distance was ${stats.distanceKm}", stats.distanceKm <= 0.25)
+    }
 }

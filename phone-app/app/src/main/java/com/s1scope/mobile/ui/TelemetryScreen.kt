@@ -222,7 +222,12 @@ private fun batteryItems(state: ScooterState): List<Pair<String, String>> =
     buildList {
         metric("State of charge", state.batteryPercent, " %", 1)
         state.batteryPercentSource?.let { add("SoC source" to it) }
-        metric("Battery health", state.batteryHealthPercent, " %", 1)
+        // The BMS does not implement SOH on every model; say so instead of
+        // showing a sentinel (or hiding the row and letting it appear to flap).
+        val health = state.batteryHealthPercent
+            ?.let { "%.1f %%".format(it) }
+            ?: "Not reported"
+        add("Battery health" to health)
         metric("Pack voltage", state.packVoltage, " V", 1)
         metric("Battery current", state.batteryCurrent, " A", 2)
         metric("Motor current", state.motorCurrent, " A", 2)

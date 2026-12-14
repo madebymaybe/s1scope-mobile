@@ -66,6 +66,7 @@ data class RideStats(
 class RideRecorder(private val config: RideRecorderConfig = RideRecorderConfig()) {
 
     private var distance = RideDistance.Accumulator()
+    private val odometerFilter = OdometerFilter()
     private var active = false
     private var startedAt: Long? = null
     private var sampleCount = 0
@@ -88,34 +89,38 @@ class RideRecorder(private val config: RideRecorderConfig = RideRecorderConfig()
     val isActive: Boolean get() = active
 
     fun onSample(input: RideInput): List<RideAction> {
-        val speedMoving = isSpeedMoving(input.speedKmh, config.movingSpeedKmh)
-        val speedStarting = isSpeedMoving(input.speedKmh, config.startSpeedKmh)
-        val odometerMoving = updateOdometerStreak(input)
+        // One consistent odometer per event: the scooter can alternate between
+        // two CAN sources with different precision. Both the motion streak and
+        // the distance accumulator must see the same stable value.
+        val sample = input.copy(odometerKm = odometerFilter.filter(input.odometerKm))
+        val speedMoving = isSpeedMoving(sample.speedKmh, config.movingSpeedKmh)
+        val speedStarting = isSpeedMoving(sample.speedKmh, config.startSpeedKmh)
+        val odometerMoving = updateOdometerStreak(sample)
         val moving = speedMoving || odometerMoving
 
         if (!active) {
             val reason = when {
                 speedStarting ->
-                    "speed ${format(input.speedKmh ?: 0.0)} km/h"
+                    "speed ${format(sample.speedKmh ?: 0.0)} km/h"
                 odometerMoving && streakKm >= config.startOdometerKm ->
                     "odometer ${format(streakKm)} km over $streakCount samples"
                 else -> null
             } ?: return emptyList()
-            begin(input)
-            return listOf(RideAction.Start(input.at, reason))
+            begin(sample)
+            return listOf(RideAction.Start(sample.at, reason))
         }
 
         sampleCount++
-        lastSampleAt = input.at
-        input.speedKmh?.let { maxSpeedKmh = maxOf(maxSpeedKmh, it) }
-        input.odometerKm?.let { lastOdometerKm = it }
-        if (firstOdometerKm == null) firstOdometerKm = input.odometerKm
+        lastSampleAt = sample.at
+        sample.speedKmh?.let { maxSpeedKmh = maxOf(maxSpeedKmh, it) }
+        sample.odometerKm?.let { lastOdometerKm = it }
+        if (firstOdometerKm == null) firstOdometerKm = sample.odometerKm
 
-        distance.add(input.toDistanceInput(), moving = moving)
-        if (moving) lastMovingAt = input.at
+        distance.add(sample.toDistanceInput(), moving = moving)
+        if (moving) lastMovingAt = sample.at
 
-        val actions = mutableListOf<RideAction>(RideAction.Append(input.at))
-        idleEnd(input.at)?.let(actions::add)
+        val actions = mutableListOf<RideAction>(RideAction.Append(sample.at))
+        idleEnd(sample.at)?.let(actions::add)
         return actions
     }
 
@@ -149,6 +154,7 @@ class RideRecorder(private val config: RideRecorderConfig = RideRecorderConfig()
         firstOdometerKm = null
         lastOdometerKm = null
         distance = RideDistance.Accumulator()
+        odometerFilter.reset()
         lastEndedStats = null
         resetStreak()
     }

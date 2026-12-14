@@ -46,6 +46,7 @@ object RideDistance {
 
     /** Stateful version so a recorder can update distance one sample at a time. */
     class Accumulator {
+        private val odometerFilter = OdometerFilter()
         private var lastOdometer: Double? = null
         private var lastAt: Long? = null
         private var lastSpeed: Double? = null
@@ -59,7 +60,9 @@ object RideDistance {
          * caller has a stronger signal (for example a confirmed odometer streak).
          */
         fun add(input: DistanceInput, moving: Boolean? = null): Boolean {
-            val odometer = input.odometerKm
+            // One consistent odometer per event: alternating precision from
+            // two CAN sources must not look like travel (or hide it).
+            val odometer = odometerFilter.filter(input.odometerKm)
             if (odometer == null) {
                 dropouts++
                 return false

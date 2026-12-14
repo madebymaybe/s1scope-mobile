@@ -103,4 +103,43 @@ class RideDistanceTest {
         assertTrue(counted)
         assertEquals(0.05, accumulator.result().distanceKm, 1e-9)
     }
+
+    @Test
+    fun `alternating odometer precision while parked contributes no distance`() {
+        // The two CAN sources of one odometer, as seen in app-20261215.log.
+        val inputs = (0 until 12).map { index ->
+            DistanceInput(
+                at = index * 2_000L,
+                speedKmh = 0.0,
+                odometerKm = if (index % 2 == 0) 15_646.944 else 15_646.0,
+            )
+        }
+
+        val result = RideDistance.compute(inputs)
+
+        assertEquals(0.0, result.distanceKm, 0.0)
+        assertEquals(0, result.acceptedSegments)
+        assertEquals(0, result.rejectedJumps)
+    }
+
+    @Test
+    fun `alternating odometer precision does not hide real movement`() {
+        // The precise source is the true odometer; the coarse one lags by a
+        // constant while both advance 0.01 km per poll (18 km/h).
+        val inputs = (0 until 20).map { index ->
+            val fine = 15_646.944 + 0.01 * index
+            val coarse = 15_646.0 + 0.01 * index
+            DistanceInput(
+                at = index * 2_000L,
+                speedKmh = 20.0,
+                odometerKm = if (index % 2 == 0) fine else coarse,
+            )
+        }
+
+        val result = RideDistance.compute(inputs)
+
+        // 0.02 km accepted every two polls, from the precise source only.
+        assertEquals(0.18, result.distanceKm, 0.021)
+        assertEquals(0, result.rejectedJumps)
+    }
 }
