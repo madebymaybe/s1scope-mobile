@@ -1,5 +1,7 @@
 package com.s1scope.mobile.data
 
+import com.s1scope.mobile.log.AppLog
+import com.s1scope.mobile.log.LogMasking
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
@@ -59,6 +61,7 @@ class ScooterApi(
                 if (http.status in 200..299) {
                     val json = runCatching { JSONObject(http.body) }.getOrNull()
                     if (json == null) {
+                        AppLog.w(TAG, "health parse error: response was not JSON")
                         ApiResult.NetworkError("Health response was not valid JSON.")
                     } else {
                         ApiResult.Success(
@@ -69,6 +72,7 @@ class ScooterApi(
                         )
                     }
                 } else {
+                    AppLog.w(TAG, "health failed: ${httpError(http).userMessage}")
                     httpError(http)
                 }
             }
@@ -82,12 +86,31 @@ class ScooterApi(
                 val http = response.value
                 if (http.status in 200..299) {
                     try {
-                        ApiResult.Success(StateParser.parse(http.body))
+                        val parsed = StateParser.parseDetailed(http.body)
+                        val state = parsed.state
+                        AppLog.d(
+                            TAG,
+                            "state ok fields=${parsed.presentFieldCount} " +
+                                "unknown=${parsed.unknownKeys} " +
+                                "can60s=${state.canFrameCounts60s.size} " +
+                                "soc=${state.socFrameCounts.size} " +
+                                "socLast=${state.socLastValues.size} " +
+                                "faults=${state.faults.size} " +
+                                "speed=${state.speedKmh} odometer=${state.odometerKm}",
+                        )
+                        ApiResult.Success(state)
                     } catch (error: StateParseException) {
+                        AppLog.w(TAG, "state parse error: ${LogMasking.detail(error.message)}")
                         ApiResult.NetworkError(error.message ?: "Could not parse scooter state.")
                     }
                 } else {
-                    httpError(http)
+                    val failure = httpError(http)
+                    AppLog.w(
+                        TAG,
+                        "state failed status=${http.status} " +
+                            "detail=${LogMasking.detail(failure.detail)}",
+                    )
+                    failure
                 }
             }
             is ApiResult.HttpError -> response
@@ -95,19 +118,32 @@ class ScooterApi(
         }
 
     fun pair(host: String, port: Int, pairingCode: String): ApiResult<String> {
-        val body = JSONObject().put("code", pairingCode.trim()).toString()
+        val code = pairingCode.trim()
+        AppLog.d(
+            TAG,
+            "pair request host=$host port=$port code=${LogMasking.maskPairingCode(code)}",
+        )
+        val body = JSONObject().put("code", code).toString()
         return when (val response = execute("POST", host, port, "/api/v1/pair", body = body)) {
             is ApiResult.Success -> {
                 val http = response.value
                 if (http.status in 200..299) {
                     val apiKey = PairingResponse.apiKey(http.body)
                     if (apiKey == null) {
+                        AppLog.w(TAG, "pair failed status=${http.status}: no api_key in response")
                         ApiResult.NetworkError("Pairing response did not contain an API key.")
                     } else {
+                        AppLog.i(TAG, "pair ok api_key=${LogMasking.maskApiKey(apiKey)}")
                         ApiResult.Success(apiKey)
                     }
                 } else {
-                    httpError(http)
+                    val failure = httpError(http)
+                    AppLog.w(
+                        TAG,
+                        "pair failed status=${http.status} " +
+                            "detail=${LogMasking.redact(LogMasking.detail(failure.detail), code)}",
+                    )
+                    failure
                 }
             }
             is ApiResult.HttpError -> response
@@ -131,6 +167,7 @@ class ScooterApi(
         body: String? = null,
     ): ApiResult<HttpResponse> {
         var connection: HttpURLConnection? = null
+        AppLog.d(TAG, "$method $path -> $host:$port")
         return try {
             val url = URL("http", host, port, path)
             connection = (url.openConnection() as HttpURLConnection).apply {
@@ -151,23 +188,35 @@ class ScooterApi(
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            AppLog.d(TAG, "$method $path <- $status (${text.length} bytes)")
             ApiResult.Success(HttpResponse(status, text))
         } catch (_: SocketTimeoutException) {
+            AppLog.w(TAG, "$method $path timed out after ${readTimeoutMs}ms")
             ApiResult.NetworkError(
                 "The scooter did not answer in time. Check the address and that the service is running."
             )
         } catch (_: ConnectException) {
+            AppLog.w(TAG, "$method $path refused at $host:$port")
             ApiResult.NetworkError(
                 "Connection refused. Is the scooter on the same Wi-Fi and the telemetry service running?"
             )
         } catch (_: UnknownHostException) {
+            AppLog.w(TAG, "$method $path unknown host $host")
             ApiResult.NetworkError("Unknown host \"$host\". Check the address.")
         } catch (error: IOException) {
+            AppLog.w(
+                TAG,
+                "$method $path failed: ${error.javaClass.simpleName} ${LogMasking.detail(error.message)}",
+            )
             ApiResult.NetworkError(
                 "Network error: ${error.message ?: error.javaClass.simpleName}"
             )
         } finally {
             connection?.disconnect()
         }
+    }
+
+    private companion object {
+        const val TAG = "ScooterApi"
     }
 }

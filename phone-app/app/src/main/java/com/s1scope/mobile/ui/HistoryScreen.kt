@@ -17,6 +17,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -27,8 +29,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -53,6 +60,7 @@ fun HistoryScreen(
             TopAppBar(
                 title = { Text("Ride history") },
                 navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
+                actions = { LogMenu() },
             )
         },
     ) { padding ->
@@ -131,6 +139,31 @@ private fun HistoryList(
                     RideCard(ride, onClick = { onOpenRide(ride) })
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LogMenu() {
+    val context = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { expanded = true }) { Text("Logs") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text("Export logs") },
+                onClick = {
+                    expanded = false
+                    shareLogs(context)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Clear logs") },
+                onClick = {
+                    expanded = false
+                    clearLogs(context)
+                },
+            )
         }
     }
 }

@@ -11,6 +11,9 @@ import com.s1scope.mobile.data.ApiResult
 import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
 import com.s1scope.mobile.data.RideDatabase
+import com.s1scope.mobile.data.RideAction
+import com.s1scope.mobile.data.RideInput
+import com.s1scope.mobile.data.RideRecorder
 import com.s1scope.mobile.data.RideRepository
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
@@ -28,6 +31,8 @@ import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncRepository
 import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncedSummary
+import com.s1scope.mobile.log.AppLog
+import com.s1scope.mobile.log.LogMasking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -114,6 +119,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     private var pollJob: Job? = null
+    private val rideRecorder = RideRecorder()
     private var rideId: Long? = null
     private var discoveryRetryJob: Job? = null
 
@@ -184,6 +190,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             isCheckingHealth = true
             connectionError = null
             healthMessage = null
+            AppLog.i(TAG_CONNECT, "health probe host=$host port=$port")
             when (val result = withContext(Dispatchers.IO) { api.health(host, port) }) {
                 is ApiResult.Success -> healthMessage = if (result.value.connected) {
                     "Scooter API reachable; vehicle link is up."
@@ -193,6 +200,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 is ApiResult.HttpError -> connectionError = result.userMessage
                 is ApiResult.NetworkError -> connectionError = result.message
             }
+            AppLog.i(
+                TAG_CONNECT,
+                "health probe result: ${healthMessage ?: connectionError ?: "unknown"}",
+            )
             isCheckingHealth = false
         }
     }
@@ -211,6 +222,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         portInput = port.toString()
         apiKeyInput = key
         settingsStore.save(ConnectionSettings(host, port, key))
+        AppLog.i(
+            TAG_CONNECT,
+            "connect attempt host=$host port=$port api_key=${LogMasking.maskApiKey(key)}",
+        )
         connectWithKey(host, port, key)
     }
 
@@ -225,6 +240,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val host = ConnectionSettingsRules.normalizeHost(hostInput)
         val port = ConnectionSettingsRules.parsePort(portInput) ?: return
         val code = pairingCodeInput.trim()
+        AppLog.i(
+            TAG_CONNECT,
+            "pair attempt host=$host port=$port code=${LogMasking.maskPairingCode(code)}",
+        )
         viewModelScope.launch {
             isConnecting = true
             connectionError = null
@@ -232,6 +251,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             when (pairResult) {
                 is ApiResult.Success -> {
                     val key = pairResult.value
+                    AppLog.i(
+                        TAG_CONNECT,
+                        "pair success api_key=${LogMasking.maskApiKey(key)}",
+                    )
                     apiKeyInput = key
                     hostInput = host
                     portInput = port.toString()
@@ -245,9 +268,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         is ApiResult.NetworkError -> connectionError = stateResult.message
                     }
                 }
-                is ApiResult.HttpError -> connectionError = pairResult.userMessage
-                is ApiResult.NetworkError -> connectionError = pairResult.message
+                is ApiResult.HttpError -> {
+                    AppLog.w(
+                        TAG_CONNECT,
+                        "pair http ${pairResult.status}: " +
+                            LogMasking.redact(
+                                LogMasking.detail(pairResult.detail),
+                                code,
+                            ),
+                    )
+                    connectionError = pairResult.userMessage
+                }
+                is ApiResult.NetworkError -> {
+                    AppLog.w(TAG_CONNECT, "pair network error: ${pairResult.message}")
+                    connectionError = pairResult.message
+                }
             }
+            AppLog.i(
+                TAG_CONNECT,
+                "pair finished: " +
+                    LogMasking.redact(connectionError ?: "connected", code),
+            )
             isConnecting = false
         }
     }
@@ -258,8 +299,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             connectionError = null
             when (val result = withContext(Dispatchers.IO) { api.state(host, port, key) }) {
                 is ApiResult.Success -> applyConnected(host, port, result.value)
-                is ApiResult.HttpError -> connectionError = result.userMessage
-                is ApiResult.NetworkError -> connectionError = result.message
+                is ApiResult.HttpError -> {
+                    AppLog.w(
+                        TAG_CONNECT,
+                        "connect http ${result.status}: ${LogMasking.detail(result.detail)}",
+                    )
+                    connectionError = result.userMessage
+                }
+                is ApiResult.NetworkError -> {
+                    AppLog.w(TAG_CONNECT, "connect network error: ${result.message}")
+                    connectionError = result.message
+                }
             }
             isConnecting = false
         }
@@ -272,11 +322,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         lastPollAt = System.currentTimeMillis()
         lastPollFailed = false
         isConnected = true
+        AppLog.i(
+            TAG_CONNECT,
+            "connected host=$host port=$port vehicleState=${state.vehicleState} " +
+                "speed=${state.speedKmh} odometer=${state.odometerKm}",
+        )
     }
 
     /** Starts the ~2 s polling loop; safe to call repeatedly. */
     fun startPolling() {
         if (pollJob != null || !isConnected) return
+        AppLog.i(TAG_POLL, "polling started host=$activeHost port=$activePort")
         pollJob = viewModelScope.launch {
             while (isActive) {
                 pollOnce()
@@ -289,11 +345,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun stopPolling() {
         pollJob?.cancel()
         pollJob = null
-        val ride = rideId
-        rideId = null
-        if (ride != null) {
-            viewModelScope.launch { rides.finishRide(ride) }
-        }
+        AppLog.i(TAG_POLL, "polling stopped")
+        rideRecorder.onDisconnected(System.currentTimeMillis())?.let { endRide(it) }
     }
 
     fun disconnect() {
@@ -303,9 +356,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         lastPollAt = null
         lastPollFailed = false
         connectionError = null
+        rideRecorder.reset()
     }
 
     private suspend fun pollOnce() {
+        val at = System.currentTimeMillis()
         val result =
             withContext(Dispatchers.IO) { api.state(activeHost, activePort, apiKeyInput) }
         when (result) {
@@ -314,11 +369,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 lastPollAt = System.currentTimeMillis()
                 lastPollFailed = false
                 connectionError = null
-                recordSample(result.value)
+                AppLog.d(
+                    TAG_POLL,
+                    "poll ok host=$activeHost speed=${result.value.speedKmh} " +
+                        "odometer=${result.value.odometerKm} " +
+                        "rideActive=${rideRecorder.isActive} rideId=${rideId ?: "-"}",
+                )
+                recordSample(result.value, at)
             }
             is ApiResult.HttpError -> {
                 lastPollFailed = true
                 connectionError = result.userMessage
+                AppLog.w(
+                    TAG_POLL,
+                    "poll http ${result.status}: ${LogMasking.detail(result.detail)}",
+                )
+                tickRide()
                 if (result.status == 401) {
                     isConnected = false
                     stopPolling()
@@ -327,14 +393,78 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             is ApiResult.NetworkError -> {
                 lastPollFailed = true
                 connectionError = result.message
+                AppLog.w(TAG_POLL, "poll network error: ${result.message}")
+                tickRide()
             }
         }
     }
 
-    private suspend fun recordSample(state: ScooterState) {
-        val id = rideId ?: rides.startRide(activeHost).also { rideId = it }
-        rides.appendSample(id, state)
+    /** Lets the idle timeout run even while polls fail and no sample arrives. */
+    private fun tickRide() {
+        rideRecorder.onTick(System.currentTimeMillis())?.let { endRide(it) }
     }
+
+    private suspend fun recordSample(state: ScooterState, at: Long) {
+        val actions = rideRecorder.onSample(RideInput(at, state.speedKmh, state.odometerKm))
+        for (action in actions) {
+            when (action) {
+                is RideAction.Start -> {
+                    val id = rides.startRide(activeHost, action.at)
+                    rideId = id
+                    AppLog.i(
+                        TAG_RIDE,
+                        "start id=$id reason=${action.reason} host=$activeHost " +
+                            "speed=${state.speedKmh} odometer=${state.odometerKm}",
+                    )
+                    rides.appendSample(id, state, at)
+                }
+
+                is RideAction.Append -> {
+                    val id = rideId ?: continue
+                    rides.appendSample(id, state, at)
+                    val stats = rideRecorder.stats()
+                    AppLog.d(
+                        TAG_RIDE,
+                        "sample id=$id n=${stats.sampleCount} speed=${state.speedKmh} " +
+                            "odometer=${state.odometerKm} distance=km(${formatKm(stats.distanceKm)})",
+                    )
+                }
+
+                is RideAction.End -> {
+                    val id = rideId
+                    rideId = null
+                    if (id != null) {
+                        rides.finishRide(id, action.at)
+                        logRideEnd(id, action)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Ends an open ride from a non-suspending context (poll stop, timeout). */
+    private fun endRide(action: RideAction.End) {
+        val id = rideId ?: return
+        rideId = null
+        logRideEnd(id, action)
+        viewModelScope.launch { rides.finishRide(id, action.at) }
+    }
+
+    private fun logRideEnd(id: Long, action: RideAction.End) {
+        val stats = rideRecorder.stats()
+        AppLog.i(
+            TAG_RIDE,
+            "end id=$id reason=${action.reason} samples=${stats.sampleCount} " +
+                "first=${stats.firstSampleAt} last=${stats.lastSampleAt} " +
+                "maxSpeed=${stats.maxSpeedKmh} " +
+                "odometer=${stats.firstOdometerKm}->${stats.lastOdometerKm} " +
+                "distance=km(${formatKm(stats.distanceKm)}) " +
+                "accepted=${stats.acceptedOdometerSegments} " +
+                "rejectedJumps=${stats.rejectedOdometerJumps}",
+        )
+    }
+
+    private fun formatKm(value: Double): String = String.format(java.util.Locale.US, "%.3f", value)
 
     /** Validates, persists and applies the relay form; restarts the client. */
     fun saveRelaySettings() {
@@ -402,16 +532,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         discovery.stop()
         relayClient.stop()
         pollJob?.cancel()
-        val ride = rideId
-        if (ride != null) {
-            // Best effort: finish the ride row if the ViewModel dies while a
-            // ride is still open. This is a single indexed UPDATE.
-            runCatching { database.closeRide(ride, System.currentTimeMillis()) }
+        val now = System.currentTimeMillis()
+        rideRecorder.onDisconnected(now)?.let { action ->
+            val ride = rideId
+            rideId = null
+            if (ride != null) {
+                logRideEnd(ride, action)
+                // Best effort: finish the ride row if the ViewModel dies while a
+                // ride is still open. This is a single indexed UPDATE.
+                runCatching { database.closeRide(ride, action.at) }
+            }
         }
         database.close()
     }
 
     private companion object {
         const val POLL_INTERVAL_MS = 2_000L
+        const val TAG_CONNECT = "Connection"
+        const val TAG_POLL = "Poll"
+        const val TAG_RIDE = "RideRecorder"
     }
 }

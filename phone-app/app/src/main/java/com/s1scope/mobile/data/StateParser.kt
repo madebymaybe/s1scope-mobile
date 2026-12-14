@@ -8,6 +8,13 @@ import org.json.JSONObject
 class StateParseException(message: String, cause: Throwable? = null) :
     Exception(message, cause)
 
+/** Parsed state plus log-safe diagnostics (no raw payload). */
+data class StateParseResult(
+    val state: ScooterState,
+    val presentFieldCount: Int,
+    val unknownKeys: List<String>,
+)
+
 /**
  * Parses the read-only `/api/v1/state` payload.
  *
@@ -16,13 +23,20 @@ class StateParseException(message: String, cause: Throwable? = null) :
  */
 object StateParser {
 
-    fun parse(json: String): ScooterState {
+    fun parse(json: String): ScooterState = parseDetailed(json).state
+
+    /**
+     * Parse plus a few non-sensitive diagnostics for the poll log: how many
+     * fields were present and which keys this app version does not know yet.
+     * The raw payload is deliberately not retained.
+     */
+    fun parseDetailed(json: String): StateParseResult {
         val obj = try {
             JSONObject(json)
         } catch (error: JSONException) {
             throw StateParseException("State response is not valid JSON", error)
         }
-        return ScooterState(
+        val state = ScooterState(
             connected = obj.optBoolean("connected", false),
             appVersion = obj.stringOrNull("app_version"),
             buildNumber = obj.intOrNull("build_number"),
@@ -79,6 +93,12 @@ object StateParser {
             socFrameCounts = obj.longMap("soc_frame_counts"),
             socLastValues = obj.doubleMap("soc_last_values"),
             updatedAt = obj.stringOrNull("updated_at"),
+        )
+        val keys = obj.keys().asSequence().toList()
+        return StateParseResult(
+            state = state,
+            presentFieldCount = keys.count { !obj.isNull(it) },
+            unknownKeys = keys.filter { it !in KNOWN_KEYS }.sorted(),
         )
     }
 
@@ -141,4 +161,29 @@ object StateParser {
             }
         }
     }
+
+    /**
+     * Keys this app understands. Anything else is reported (as a name only)
+     * in the poll log so a newer scooter firmware is visible without dumping
+     * the payload.
+     */
+    private val KNOWN_KEYS: Set<String> = setOf(
+        "connected", "app_version", "build_number", "vehicle_data_available",
+        "telemetry_status", "can_registration_status", "host", "last_frame",
+        "last_raw_frame_id", "last_can_packet_at", "last_decoded_frame_at",
+        "last_vehicle_frame_at", "battery_percent", "battery_percent_source",
+        "battery_health_percent", "range_km", "range_eco_km", "range_sport_km",
+        "motor_current", "speed_kmh", "odometer_km", "pack_voltage",
+        "battery_current", "charging_current_a", "charging_voltage_v",
+        "charging_power_w", "motor_temperature_c", "controller_temperature_c",
+        "pack_temperature_c", "pack_temperature_min_c", "pack_temperature_max_c",
+        "pdu_temperature_c", "balancing_temperature_c", "charging_rate_percent",
+        "charging", "charger_plugged_in", "charge_time_to_80_slow_min",
+        "charge_time_to_full_slow_min", "cell_voltage_min_v", "cell_voltage_max_v",
+        "cell_voltage_delta_v", "cell_voltage_delta_mv",
+        "cell_voltage_delta_reported_mv", "locked", "side_stand_up",
+        "front_brake_pressed", "rear_brake_pressed", "vehicle_state", "faults",
+        "frames_per_second", "can_packets_total", "decoded_frames_total",
+        "can_frame_counts_60s", "soc_frame_counts", "soc_last_values", "updated_at",
+    )
 }

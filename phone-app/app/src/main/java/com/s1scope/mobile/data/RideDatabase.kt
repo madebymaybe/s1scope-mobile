@@ -139,32 +139,63 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                    COUNT(s.id) AS sample_count,
                    MAX(s.speed_kmh) AS max_speed,
                    MIN(s.battery_percent) AS min_battery,
-                   MAX(s.battery_percent) AS max_battery,
-                   MAX(s.odometer_km) - MIN(s.odometer_km) AS odometer_delta
+                   MAX(s.battery_percent) AS max_battery
             FROM rides r
             LEFT JOIN ride_samples s ON s.ride_id = r.id
             GROUP BY r.id
             ORDER BY r.started_at DESC
         """.trimIndent()
+        val distances = queryRideDistances()
         return readableDatabase.rawQuery(sql, null).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
-                    add(
-                        RideSummary(
-                            id = cursor.getLong(cursor.getColumnIndexOrThrow("id")),
-                            host = cursor.getString(cursor.getColumnIndexOrThrow("host")),
-                            startedAt = cursor.getLong(cursor.getColumnIndexOrThrow("started_at")),
-                            endedAt = cursor.longOrNull("ended_at"),
-                            sampleCount = cursor.getInt(cursor.getColumnIndexOrThrow("sample_count")),
-                            maxSpeedKmh = cursor.doubleOrNull("max_speed"),
-                            minBatteryPercent = cursor.doubleOrNull("min_battery"),
-                            maxBatteryPercent = cursor.doubleOrNull("max_battery"),
-                            odometerDeltaKm = cursor.doubleOrNull("odometer_delta"),
-                        )
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow("id"))
+                    val summary = RideSummary(
+                        id = id,
+                        host = cursor.getString(cursor.getColumnIndexOrThrow("host")),
+                        startedAt = cursor.getLong(cursor.getColumnIndexOrThrow("started_at")),
+                        endedAt = cursor.longOrNull("ended_at"),
+                        sampleCount = cursor.getInt(cursor.getColumnIndexOrThrow("sample_count")),
+                        maxSpeedKmh = cursor.doubleOrNull("max_speed"),
+                        minBatteryPercent = cursor.doubleOrNull("min_battery"),
+                        maxBatteryPercent = cursor.doubleOrNull("max_battery"),
+                        // Robust accumulation, not MAX-MIN: a parked source
+                        // switch must not look like travel.
+                        odometerDeltaKm = distances[id]?.distanceKm,
                     )
+                    if (summary.isMeaningful()) add(summary)
                 }
             }
         }
+    }
+
+    /**
+     * Distance per ride from consecutive samples. Reads the three fields the
+     * algorithm needs, ordered so each ride's samples are contiguous.
+     */
+    private fun queryRideDistances(): Map<Long, DistanceResult> {
+        val sql = """
+            SELECT ride_id, recorded_at, speed_kmh, odometer_km
+            FROM ride_samples
+            ORDER BY ride_id, recorded_at
+        """.trimIndent()
+        val accumulators = HashMap<Long, RideDistance.Accumulator>()
+        readableDatabase.rawQuery(sql, null).use { cursor ->
+            val rideCol = cursor.getColumnIndexOrThrow("ride_id")
+            val atCol = cursor.getColumnIndexOrThrow("recorded_at")
+            val speedCol = cursor.getColumnIndexOrThrow("speed_kmh")
+            val odoCol = cursor.getColumnIndexOrThrow("odometer_km")
+            while (cursor.moveToNext()) {
+                val rideId = cursor.getLong(rideCol)
+                val input = DistanceInput(
+                    at = cursor.getLong(atCol),
+                    speedKmh = if (cursor.isNull(speedCol)) null else cursor.getDouble(speedCol),
+                    odometerKm = if (cursor.isNull(odoCol)) null else cursor.getDouble(odoCol),
+                )
+                accumulators.getOrPut(rideId) { RideDistance.Accumulator() }.add(input)
+            }
+        }
+        return accumulators.mapValues { it.value.result() }
     }
 
     fun querySamples(rideId: Long): List<RideSample> {
@@ -194,6 +225,17 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                 }
             }
         }
+    }
+
+    /**
+     * A connection session with no motion and no real distance is not a ride.
+     * Rows are kept in the database (nothing is deleted) but hidden from the
+     * history list so pre-fix idle sessions do not clutter it.
+     */
+    private fun RideSummary.isMeaningful(): Boolean {
+        val speed = maxSpeedKmh ?: 0.0
+        val distance = odometerDeltaKm ?: 0.0
+        return speed > MIN_RIDE_SPEED_KMH || distance >= MIN_RIDE_DISTANCE_KM
     }
 
     // --- relay sync ledger ------------------------------------------------
@@ -360,5 +402,11 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     private companion object {
         const val DATABASE_NAME = "s1scope_rides.db"
         const val DATABASE_VERSION = 2
+
+        /** Below this a session never moved. */
+        const val MIN_RIDE_SPEED_KMH = 0.5
+
+        /** Below this the odometer never showed real travel. */
+        const val MIN_RIDE_DISTANCE_KM = 0.01
     }
 }

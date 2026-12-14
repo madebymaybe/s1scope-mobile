@@ -8,6 +8,8 @@ import com.olaha.sync.v1.PhoneFrame
 import com.olaha.sync.v1.PhoneHello
 import com.olaha.sync.v1.RelayAuthentication
 import com.olaha.sync.v1.StoredAck
+import com.s1scope.mobile.log.AppLog
+import com.s1scope.mobile.log.LogMasking
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -72,9 +74,13 @@ class RelaySyncClient(
      * @return true when a coroutine was launched.
      */
     fun start(scope: CoroutineScope): Boolean {
-        if (job?.isActive == true) return false
+        if (job?.isActive == true) {
+            AppLog.d(TAG, "start ignored: already running")
+            return false
+        }
         val cfg = config()
         if (!cfg.isConfigured()) {
+            AppLog.i(TAG, "start skipped: relay is not configured")
             update { it.copy(running = false, connected = false, phase = SyncPhase.DISABLED) }
             return false
         }
@@ -82,11 +88,17 @@ class RelaySyncClient(
         val childScope = CoroutineScope(
             scope.coroutineContext + supervisor + CoroutineName("relay-sync")
         )
+        AppLog.i(
+            TAG,
+            "start host=${cfg.host} port=${cfg.port} tls=${cfg.tls} " +
+                "phone=${cfg.phoneIdHex.take(8)}…",
+        )
         job = childScope.launch(dispatcher) { runLoop() }
         return true
     }
 
     fun stop() {
+        if (job != null) AppLog.i(TAG, "stop requested")
         job?.cancel()
         job = null
     }
@@ -95,6 +107,7 @@ class RelaySyncClient(
 
     private suspend fun runLoop() {
         val existingGaps = runCatching { store.gapCount() }.getOrDefault(0)
+        AppLog.i(TAG, "loop started existingGaps=$existingGaps")
         update {
             it.copy(
                 running = true,
@@ -108,19 +121,27 @@ class RelaySyncClient(
             while (currentCoroutineContext().isActive) {
                 val cfg = config()
                 if (!cfg.isConfigured()) {
+                    AppLog.i(TAG, "loop stopping: relay is no longer configured")
                     update { it.copy(phase = SyncPhase.DISABLED, connected = false) }
                     return
                 }
                 try {
+                    AppLog.d(TAG, "connecting to ${cfg.host}:${cfg.port}")
                     transportFactory(cfg).use { transport ->
                         transport.connect().use { connection -> runSession(connection) }
                     }
                     // A stream that ended cleanly still reconnects, but does
                     // not escalate the backoff.
+                    AppLog.i(TAG, "session ended cleanly; reconnecting")
                     attempt = 0
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
+                    AppLog.w(
+                        TAG,
+                        "session failed: ${describe(error)} " +
+                            "consecutive=${_status.value.consecutiveFailures + 1}",
+                    )
                     update {
                         it.copy(
                             connected = false,
@@ -130,6 +151,7 @@ class RelaySyncClient(
                     }
                 }
                 val delayMs = retryDelayMillis(attempt++)
+                AppLog.d(TAG, "backoff ${delayMs}ms")
                 update {
                     it.copy(
                         connected = false,
@@ -140,6 +162,7 @@ class RelaySyncClient(
                 sleeper(delayMs)
             }
         } finally {
+            AppLog.i(TAG, "loop stopped")
             update {
                 it.copy(
                     running = false,
@@ -171,6 +194,7 @@ class RelaySyncClient(
             connection.send(helloFrame(phoneId))
             withTimeout(AUTH_TIMEOUT_MS) { challenge.await() }
             connection.send(authenticationFrame())
+            AppLog.i(TAG, "authenticated; syncing")
             update { it.copy(phase = SyncPhase.SYNCING, connected = true) }
         }
 
@@ -189,6 +213,7 @@ class RelaySyncClient(
             }
         } finally {
             sender.cancel()
+            AppLog.d(TAG, "delivery stream closed")
             update { it.copy(connected = false) }
         }
     }
@@ -203,14 +228,24 @@ class RelaySyncClient(
         } catch (error: Exception) {
             // Never acknowledge something we could not store. The relay keeps
             // the ciphertext and may redeliver it.
+            AppLog.w(TAG, "batch decode failed: ${LogMasking.detail(error.message)}")
             update { it.copy(decodeErrors = it.decodeErrors + 1) }
             return
         }
-        if (records.isEmpty()) return
+        if (records.isEmpty()) {
+            AppLog.d(TAG, "batch decoded to no records")
+            return
+        }
 
         // Durable first: this call commits every accepted record and the
         // advanced watermark before it returns.
         val result = store.recordBatch(records)
+
+        AppLog.d(
+            TAG,
+            "batch records=${records.size} inserted=${result.inserted} " +
+                "duplicates=${result.duplicates}",
+        )
 
         update {
             it.copy(
@@ -225,6 +260,10 @@ class RelaySyncClient(
             if (watermark.throughSequence <= (acked[key] ?: 0L)) continue
             connection.send(storedAckFrame(watermark))
             acked[key] = watermark.throughSequence
+            AppLog.d(
+                TAG,
+                "ack scooter=${key.take(8)}… through=${watermark.throughSequence}",
+            )
             update {
                 it.copy(
                     acksSent = it.acksSent + 1,
@@ -243,6 +282,12 @@ class RelaySyncClient(
                 reason = gap.reason,
                 receivedAt = clock(),
             )
+        )
+        AppLog.w(
+            TAG,
+            "gap scooter=${Hex.encode(gap.scooterId.toByteArray()).take(8)}… " +
+                "${gap.firstMissingSequence}-${gap.lastMissingSequence} " +
+                "reason=${LogMasking.detail(gap.reason)} recorded=$recorded",
         )
         // Advisory only: no watermark is touched here.
         update {
@@ -306,6 +351,8 @@ class RelaySyncClient(
     companion object {
         /** Matches the relay's supported contract version (ProtocolVersions). */
         const val PROTOCOL_VERSION: Int = 1
+
+        private const val TAG = "RelaySync"
 
         /**
          * DEV placeholder. No authentication construction exists yet
