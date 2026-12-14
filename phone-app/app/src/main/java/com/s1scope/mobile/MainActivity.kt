@@ -20,4 +20,14 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        AppVisibility.isForeground = true
+    }
+
+    override fun onStop() {
+        AppVisibility.isForeground = false
+        super.onStop()
+    }
 }

@@ -378,6 +378,13 @@ private fun RideSummaryBlock(ride: RideSummary) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(rideStats(ride), style = MaterialTheme.typography.bodyMedium)
+            ride.endReason?.let { reason ->
+                Text(
+                    "Ended: $reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Text(
                 ride.host,
                 style = MaterialTheme.typography.bodySmall,

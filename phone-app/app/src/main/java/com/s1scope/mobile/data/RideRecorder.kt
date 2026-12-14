@@ -138,6 +138,38 @@ class RideRecorder(private val config: RideRecorderConfig = RideRecorderConfig()
             null
         }
 
+    /** Ends an open ride for a caller-chosen reason (user stop, service stop). */
+    fun onStop(at: Long, reason: String): RideAction.End? = if (active) end(at, reason) else null
+
+    /**
+     * Re-attaches to a ride row that survived a process death. The recorder
+     * cannot know the samples before the restart, so it starts a fresh
+     * accumulator seeded with the last known sample. The idle clock starts at
+     * that sample, which is exactly what an interrupted session needs.
+     */
+    fun resume(
+        at: Long,
+        speedKmh: Double?,
+        odometerKm: Double?,
+        startedAt: Long = at,
+    ) {
+        active = true
+        this.startedAt = startedAt
+        sampleCount = 0
+        firstSampleAt = at
+        lastSampleAt = at
+        lastMovingAt = at
+        maxSpeedKmh = speedKmh ?: 0.0
+        firstOdometerKm = odometerKm
+        lastOdometerKm = odometerKm
+        distance = RideDistance.Accumulator()
+        odometerFilter.reset()
+        lastEndedStats = null
+        resetStreak()
+        streakPreviousOdometer = odometerKm
+        streakPreviousAt = at
+    }
+
     /** Current ride stats while active, otherwise the stats of the last ended ride. */
     fun stats(): RideStats =
         if (active) currentStats() else lastEndedStats ?: RideStats()

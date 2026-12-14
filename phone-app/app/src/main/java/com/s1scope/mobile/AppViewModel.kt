@@ -10,11 +10,6 @@ import androidx.lifecycle.viewModelScope
 import com.s1scope.mobile.data.ApiResult
 import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
-import com.s1scope.mobile.data.RideDatabase
-import com.s1scope.mobile.data.RideAction
-import com.s1scope.mobile.data.RideInput
-import com.s1scope.mobile.data.RideRecorder
-import com.s1scope.mobile.data.RideRepository
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
 import com.s1scope.mobile.data.ScooterApi
@@ -33,16 +28,19 @@ import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncedSummary
 import com.s1scope.mobile.log.AppLog
 import com.s1scope.mobile.log.LogMasking
+import com.s1scope.mobile.service.RideRecordingService
+import com.s1scope.mobile.service.RideSessionController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Holds the connection form, the polling loop and the ride recorder.
+ * Holds the connection form and mirrors the process-wide
+ * [RideSessionController] (polling + ride recording) into Compose state.
  *
  * Reads are strictly read-only: the only calls made are GET /health,
  * GET /state and POST /pair.
@@ -51,13 +49,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsStore = SettingsStore(application)
     private val api = ScooterApi()
-    private val database = RideDatabase(application)
-    private val rides = RideRepository(database)
+    private val controller = RideSessionController.get(application)
+    private val rides = controller.repository
 
     // Relay sync. Disabled by default; the endpoint and phone id are persisted.
     @Volatile
     private var relayConfig: RelaySyncConfig = RelaySyncConfig()
-    private val syncRepository = SyncRepository(database)
+    private val syncRepository = SyncRepository(controller.database)
     private val relayClient = RelaySyncClient(syncRepository, config = { relayConfig })
     val syncStatus: StateFlow<SyncStatus> get() = relayClient.status
 
@@ -72,7 +70,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var pairingCodeInput by mutableStateOf("")
     var usePairingCode by mutableStateOf(false)
 
-    // Connection / live state.
+    // Connection / live state (mirrored from the controller).
     var isConnecting by mutableStateOf(false)
         private set
     var isConnected by mutableStateOf(false)
@@ -91,6 +89,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var activeHost by mutableStateOf("")
         private set
     var activePort by mutableIntStateOf(ConnectionSettingsRules.DEFAULT_PORT)
+        private set
+
+    // Live ride state (the service records it even while this screen is gone).
+    var rideActive by mutableStateOf(false)
+        private set
+    var rideId by mutableStateOf<Long?>(null)
+        private set
+    var rideSampleCount by mutableStateOf(0)
+        private set
+    var rideDistanceKm by mutableStateOf(0.0)
         private set
 
     // History.
@@ -118,9 +126,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var syncGaps by mutableStateOf<List<SyncGap>>(emptyList())
         private set
 
-    private var pollJob: Job? = null
-    private val rideRecorder = RideRecorder()
-    private var rideId: Long? = null
     private var discoveryRetryJob: Job? = null
 
     init {
@@ -137,6 +142,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         relayEnabled = relay.enabled
         relayPhoneId = relay.phoneIdHex
         if (relay.enabled) relayClient.start(viewModelScope)
+
+        // Mirror the service's state so the live screen, the notification and
+        // history all describe the same ride.
+        viewModelScope.launch {
+            controller.state.collect { state ->
+                isConnected = state.connected
+                scooterState = state.scooterState
+                lastPollAt = state.lastPollAt
+                lastPollFailed = state.lastPollFailed
+                activeHost = state.host
+                if (state.port > 0) activePort = state.port
+                rideActive = state.recording
+                rideId = state.rideId
+                rideSampleCount = state.rideSampleCount
+                rideDistanceKm = state.rideDistanceKm
+                when {
+                    state.error != null -> connectionError = state.error
+                    state.connected -> connectionError = null
+                }
+            }
+        }
+
+        // A ride can end while the app is in the background; refresh history
+        // as soon as the row is closed.
+        viewModelScope.launch {
+            controller.ridesChanged.collect { loadHistory() }
+        }
     }
 
     /** Starts the LAN search; the connection screen calls this while resumed. */
@@ -263,7 +295,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     settingsStore.save(ConnectionSettings(host, port, key))
                     val stateResult = withContext(Dispatchers.IO) { api.state(host, port, key) }
                     when (stateResult) {
-                        is ApiResult.Success -> applyConnected(host, port, stateResult.value)
+                        is ApiResult.Success -> applyConnected(host, port, key, stateResult.value)
                         is ApiResult.HttpError -> connectionError = stateResult.userMessage
                         is ApiResult.NetworkError -> connectionError = stateResult.message
                     }
@@ -298,7 +330,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             isConnecting = true
             connectionError = null
             when (val result = withContext(Dispatchers.IO) { api.state(host, port, key) }) {
-                is ApiResult.Success -> applyConnected(host, port, result.value)
+                is ApiResult.Success -> applyConnected(host, port, key, result.value)
                 is ApiResult.HttpError -> {
                     AppLog.w(
                         TAG_CONNECT,
@@ -315,156 +347,34 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun applyConnected(host: String, port: Int, state: ScooterState) {
-        activeHost = host
-        activePort = port
-        scooterState = state
-        lastPollAt = System.currentTimeMillis()
-        lastPollFailed = false
-        isConnected = true
+    private fun applyConnected(host: String, port: Int, key: String, state: ScooterState) {
         AppLog.i(
             TAG_CONNECT,
             "connected host=$host port=$port vehicleState=${state.vehicleState} " +
                 "speed=${state.speedKmh} odometer=${state.odometerKm}",
         )
+        // The controller polls from now on; the foreground service keeps the
+        // process alive when this screen goes away.
+        controller.startSession(host, port, key, state)
+        RideRecordingService.ensure(getApplication())
     }
 
-    /** Starts the ~2 s polling loop; safe to call repeatedly. */
+    /** Re-arms the recording service when the live screen resumes. */
     fun startPolling() {
-        if (pollJob != null || !isConnected) return
-        AppLog.i(TAG_POLL, "polling started host=$activeHost port=$activePort")
-        pollJob = viewModelScope.launch {
-            while (isActive) {
-                pollOnce()
-                delay(POLL_INTERVAL_MS)
-            }
-        }
-    }
-
-    /** Stops polling and closes the current ride row. */
-    fun stopPolling() {
-        pollJob?.cancel()
-        pollJob = null
-        AppLog.i(TAG_POLL, "polling stopped")
-        rideRecorder.onDisconnected(System.currentTimeMillis())?.let { endRide(it) }
+        if (!controller.state.value.connected) return
+        RideRecordingService.ensure(getApplication())
     }
 
     fun disconnect() {
-        stopPolling()
-        isConnected = false
-        scooterState = null
-        lastPollAt = null
-        lastPollFailed = false
+        controller.disconnect()
+        healthMessage = null
         connectionError = null
-        rideRecorder.reset()
     }
 
-    private suspend fun pollOnce() {
-        val at = System.currentTimeMillis()
-        val result =
-            withContext(Dispatchers.IO) { api.state(activeHost, activePort, apiKeyInput) }
-        when (result) {
-            is ApiResult.Success -> {
-                scooterState = result.value
-                lastPollAt = System.currentTimeMillis()
-                lastPollFailed = false
-                connectionError = null
-                AppLog.d(
-                    TAG_POLL,
-                    "poll ok host=$activeHost speed=${result.value.speedKmh} " +
-                        "odometer=${result.value.odometerKm} " +
-                        "rideActive=${rideRecorder.isActive} rideId=${rideId ?: "-"}",
-                )
-                recordSample(result.value, at)
-            }
-            is ApiResult.HttpError -> {
-                lastPollFailed = true
-                connectionError = result.userMessage
-                AppLog.w(
-                    TAG_POLL,
-                    "poll http ${result.status}: ${LogMasking.detail(result.detail)}",
-                )
-                tickRide()
-                if (result.status == 401) {
-                    isConnected = false
-                    stopPolling()
-                }
-            }
-            is ApiResult.NetworkError -> {
-                lastPollFailed = true
-                connectionError = result.message
-                AppLog.w(TAG_POLL, "poll network error: ${result.message}")
-                tickRide()
-            }
-        }
+    /** Ends the current ride but keeps the connection (and polling) alive. */
+    fun stopRide() {
+        controller.stopRide("stopped by user")
     }
-
-    /** Lets the idle timeout run even while polls fail and no sample arrives. */
-    private fun tickRide() {
-        rideRecorder.onTick(System.currentTimeMillis())?.let { endRide(it) }
-    }
-
-    private suspend fun recordSample(state: ScooterState, at: Long) {
-        val actions = rideRecorder.onSample(RideInput(at, state.speedKmh, state.odometerKm))
-        for (action in actions) {
-            when (action) {
-                is RideAction.Start -> {
-                    val id = rides.startRide(activeHost, action.at)
-                    rideId = id
-                    AppLog.i(
-                        TAG_RIDE,
-                        "start id=$id reason=${action.reason} host=$activeHost " +
-                            "speed=${state.speedKmh} odometer=${state.odometerKm}",
-                    )
-                    rides.appendSample(id, state, at)
-                }
-
-                is RideAction.Append -> {
-                    val id = rideId ?: continue
-                    rides.appendSample(id, state, at)
-                    val stats = rideRecorder.stats()
-                    AppLog.d(
-                        TAG_RIDE,
-                        "sample id=$id n=${stats.sampleCount} speed=${state.speedKmh} " +
-                            "odometer=${state.odometerKm} distance=km(${formatKm(stats.distanceKm)})",
-                    )
-                }
-
-                is RideAction.End -> {
-                    val id = rideId
-                    rideId = null
-                    if (id != null) {
-                        rides.finishRide(id, action.at)
-                        logRideEnd(id, action)
-                    }
-                }
-            }
-        }
-    }
-
-    /** Ends an open ride from a non-suspending context (poll stop, timeout). */
-    private fun endRide(action: RideAction.End) {
-        val id = rideId ?: return
-        rideId = null
-        logRideEnd(id, action)
-        viewModelScope.launch { rides.finishRide(id, action.at) }
-    }
-
-    private fun logRideEnd(id: Long, action: RideAction.End) {
-        val stats = rideRecorder.stats()
-        AppLog.i(
-            TAG_RIDE,
-            "end id=$id reason=${action.reason} samples=${stats.sampleCount} " +
-                "first=${stats.firstSampleAt} last=${stats.lastSampleAt} " +
-                "maxSpeed=${stats.maxSpeedKmh} " +
-                "odometer=${stats.firstOdometerKm}->${stats.lastOdometerKm} " +
-                "distance=km(${formatKm(stats.distanceKm)}) " +
-                "accepted=${stats.acceptedOdometerSegments} " +
-                "rejectedJumps=${stats.rejectedOdometerJumps}",
-        )
-    }
-
-    private fun formatKm(value: Double): String = String.format(java.util.Locale.US, "%.3f", value)
 
     /** Validates, persists and applies the relay form; restarts the client. */
     fun saveRelaySettings() {
@@ -531,25 +441,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         discovery.stop()
         relayClient.stop()
-        pollJob?.cancel()
-        val now = System.currentTimeMillis()
-        rideRecorder.onDisconnected(now)?.let { action ->
-            val ride = rideId
-            rideId = null
-            if (ride != null) {
-                logRideEnd(ride, action)
-                // Best effort: finish the ride row if the ViewModel dies while a
-                // ride is still open. This is a single indexed UPDATE.
-                runCatching { database.closeRide(ride, action.at) }
-            }
-        }
-        database.close()
+        // The ride-recording service owns polling and the database now; an
+        // activity going away must not stop a ride or close the shared DB.
     }
 
     private companion object {
-        const val POLL_INTERVAL_MS = 2_000L
         const val TAG_CONNECT = "Connection"
-        const val TAG_POLL = "Poll"
-        const val TAG_RIDE = "RideRecorder"
     }
 }

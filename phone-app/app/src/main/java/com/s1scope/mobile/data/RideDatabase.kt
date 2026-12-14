@@ -37,6 +37,8 @@ data class RideSummary(
     val minBatteryPercent: Double?,
     val maxBatteryPercent: Double?,
     val odometerDeltaKm: Double?,
+    /** Why the ride was closed (idle, disconnected, stopped, interrupted…). */
+    val endReason: String? = null,
 )
 
 /**
@@ -62,7 +64,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 host TEXT NOT NULL,
                 started_at INTEGER NOT NULL,
-                ended_at INTEGER
+                ended_at INTEGER,
+                end_reason TEXT
             )
             """.trimIndent()
         )
@@ -92,9 +95,10 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Incremental migration: existing rides are kept. v2 only adds the
-        // relay sync ledger.
+        // Incremental migration: existing rides are kept. v2 adds the relay
+        // sync ledger, v3 the end reason of a ride.
         if (oldVersion < 2) createSyncTables(db)
+        if (oldVersion < 3) db.execSQL("ALTER TABLE rides ADD COLUMN end_reason TEXT")
     }
 
     fun insertRide(host: String, startedAt: Long): Long =
@@ -107,14 +111,41 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             },
         )
 
-    fun closeRide(rideId: Long, endedAt: Long) {
+    fun closeRide(rideId: Long, endedAt: Long, reason: String? = null) {
         writableDatabase.update(
             "rides",
-            ContentValues().apply { put("ended_at", endedAt) },
+            ContentValues().apply {
+                put("ended_at", endedAt)
+                if (reason == null) putNull("end_reason") else put("end_reason", reason)
+            },
             "id = ?",
             arrayOf(rideId.toString()),
         )
     }
+
+    /**
+     * Rides that were never closed, oldest first, with the newest sample's
+     * values. A process death leaves these behind; the session controller
+     * either closes them as interrupted or adopts them.
+     */
+    fun queryOpenRides(): List<OpenRide> =
+        readableDatabase.rawQuery(RideQueries.OPEN_RIDES, null).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        OpenRide(
+                            id = cursor.getLong(cursor.getColumnIndexOrThrow("id")),
+                            host = cursor.getString(cursor.getColumnIndexOrThrow("host")),
+                            startedAt = cursor.getLong(cursor.getColumnIndexOrThrow("started_at")),
+                            lastActivityAt =
+                                cursor.getLong(cursor.getColumnIndexOrThrow("last_activity")),
+                            lastSpeedKmh = cursor.doubleOrNull("last_speed"),
+                            lastOdometerKm = cursor.doubleOrNull("last_odometer"),
+                        )
+                    )
+                }
+            }
+        }
 
     fun insertSample(rideId: Long, state: ScooterState, recordedAt: Long): Long {
         val values = ContentValues().apply {
@@ -135,7 +166,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
 
     fun queryRides(): List<RideSummary> {
         val sql = """
-            SELECT r.id, r.host, r.started_at, r.ended_at,
+            SELECT r.id, r.host, r.started_at, r.ended_at, r.end_reason,
                    COUNT(s.id) AS sample_count,
                    MAX(s.speed_kmh) AS max_speed,
                    MIN(s.battery_percent) AS min_battery,
@@ -162,6 +193,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                         // Robust accumulation, not MAX-MIN: a parked source
                         // switch must not look like travel.
                         odometerDeltaKm = distances[id]?.distanceKm,
+                        endReason = cursor.stringOrNull("end_reason"),
                     )
                     if (summary.isMeaningful()) add(summary)
                 }
@@ -401,7 +433,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
 
     private companion object {
         const val DATABASE_NAME = "s1scope_rides.db"
-        const val DATABASE_VERSION = 2
+        const val DATABASE_VERSION = 3
 
         /** Below this a session never moved. */
         const val MIN_RIDE_SPEED_KMH = 0.5

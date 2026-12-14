@@ -23,6 +23,19 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    // --- background recording --------------------------------------------
+
+    /**
+     * True while the ride-recording foreground service should keep running.
+     * Persisted so a service restarted by the system after a process death
+     * can rebuild its polling session from the saved connection.
+     */
+    fun isRecordingEnabled(): Boolean = prefs.getBoolean(KEY_RECORDING_ENABLED, false)
+
+    fun setRecordingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_RECORDING_ENABLED, enabled).apply()
+    }
+
     // --- relay sync -------------------------------------------------------
 
     /**
@@ -66,5 +79,6 @@ class SettingsStore(context: Context) {
         const val KEY_RELAY_TLS = "relay_tls"
         const val KEY_RELAY_ENABLED = "relay_enabled"
         const val KEY_PHONE_ID = "phone_id"
+        const val KEY_RECORDING_ENABLED = "recording_enabled"
     }
 }

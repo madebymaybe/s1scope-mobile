@@ -1,18 +1,43 @@
 package com.s1scope.mobile.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.s1scope.mobile.AppViewModel
 
 @Composable
 fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
     var screen by rememberSaveable { mutableStateOf(AppScreen.CONNECT) }
+
+    // Android 13+: the ongoing ride notification needs POST_NOTIFICATIONS.
+    // Denying it does not stop the foreground service, it only hides the
+    // notification, so this is asked once and never blocks connecting.
+    val context = LocalContext.current
+    val requestNotifications = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {}
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val backDestination = backTarget(screen, viewModel.isConnected)
 
     // Connecting enters the live screen; losing the connection returns to it.

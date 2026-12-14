@@ -23,7 +23,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.ScooterState
 
@@ -33,10 +34,10 @@ fun TelemetryScreen(
     viewModel: AppViewModel,
     onHistory: () -> Unit,
 ) {
-    // Poll only while the screen is actually resumed (visible and in front).
-    LifecycleResumeEffect(Unit) {
+    // Polling and ride recording live in the foreground service. Resuming the
+    // screen only re-arms the service; leaving it must never stop a ride.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.startPolling()
-        onPauseOrDispose { viewModel.stopPolling() }
     }
 
     Scaffold(
@@ -57,6 +58,7 @@ fun TelemetryScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { ConnectionCard(viewModel) }
+            item { RideCard(viewModel) }
             if (state == null) {
                 item {
                     SectionCard("Waiting") {
@@ -126,6 +128,57 @@ private fun ConnectionCard(viewModel: AppViewModel) {
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Ride state as reported by the recording service. The same state backs the
+ * notification, so the screen and the shade can never disagree.
+ */
+@Composable
+private fun RideCard(viewModel: AppViewModel) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (viewModel.rideActive) "Recording ride" else "Background recording",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (viewModel.rideActive) {
+                    TextButton(onClick = { viewModel.stopRide() }) { Text("Stop ride") }
+                }
+            }
+            if (viewModel.rideActive) {
+                Text(
+                    "%d samples · %.2f km".format(
+                        viewModel.rideSampleCount,
+                        viewModel.rideDistanceKm,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "Recording continues with the screen off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    "Rides keep recording with the screen off. A ride starts " +
+                        "automatically when the scooter moves and ends after 2 minutes " +
+                        "without motion.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

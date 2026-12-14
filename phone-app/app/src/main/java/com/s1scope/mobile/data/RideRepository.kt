@@ -12,12 +12,18 @@ class RideRepository(private val database: RideDatabase) {
     suspend fun appendSample(rideId: Long, state: ScooterState, at: Long = System.currentTimeMillis()) =
         withContext(Dispatchers.IO) { database.insertSample(rideId, state, at) }
 
-    suspend fun finishRide(rideId: Long, at: Long = System.currentTimeMillis()) =
-        withContext(Dispatchers.IO) { database.closeRide(rideId, at) }
+    suspend fun finishRide(
+        rideId: Long,
+        at: Long = System.currentTimeMillis(),
+        reason: String? = null,
+    ) = withContext(Dispatchers.IO) { database.closeRide(rideId, at, reason) }
 
     suspend fun rides(): List<RideSummary> =
         withContext(Dispatchers.IO) { database.queryRides() }
 
     suspend fun samples(rideId: Long): List<RideSample> =
         withContext(Dispatchers.IO) { database.querySamples(rideId) }
+
+    suspend fun openRides(): List<OpenRide> =
+        withContext(Dispatchers.IO) { database.queryOpenRides() }
 }
