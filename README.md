@@ -1,5 +1,7 @@
 # s1scope-mobile
 
+[![CI](https://github.com/madebymaybe/s1scope-mobile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/madebymaybe/s1scope-mobile/actions/workflows/ci.yml)
+
 The Android companion app for the S1 scooter, plus the optional self-hosted
 relay that forwards encrypted telemetry between the scooter and paired phones.
 
@@ -18,7 +20,12 @@ This is one of three repositories split out of the earlier combined checkout:
   LAN API, shows live telemetry, records ride sessions, lists ride history, and
   can sync through a relay. It only issues `GET /api/v1/health`,
   `GET /api/v1/state`, and `POST /api/v1/pair`; it never sends commands to the
-  scooter.
+  scooter. The scooter advertises `_ola-telemetry._tcp` over mDNS; the app
+  discovers it on the connection screen (tap a found scooter to fill in host and
+  port) while manual entry remains available.
+  Relay settings show this phone's routing-only phone ID (the value provisioned
+  on the head unit), and the ride history lists rides recorded on the phone as
+  well as rides synced from the relay.
 - `relay/` - an optional standalone Kotlin/JVM gRPC relay. It routes and
   temporarily queues opaque, end-to-end-encrypted batches between a scooter and
   its paired phones. It has no accounts and never parses, decrypts, or logs
@@ -59,6 +66,27 @@ cd relay
 The relay does not depend on the protocol composite build. See
 [`relay/README.md`](relay/README.md) for Docker, configuration
 (`relay.conf.example`), and operations.
+
+### CI
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) has two jobs:
+
+- **phone-app** - JDK 25 (Temurin) and the Android SDK (platform 37); runs
+  `:app:assembleDebug :app:testDebugUnitTest`. The workflow checks both
+  repositories out as siblings so `../../s1scope-protocol` resolves, and it
+  needs a repository secret named **`S1SCOPE_PROTOCOL_TOKEN`**: a repo-scoped
+  personal access token with read access to the private
+  `madebymaybe/s1scope-protocol`. Without it the job stops with an explicit
+  "missing token" error instead of failing inside Gradle.
+- **relay** - JDK 25 only; runs `./gradlew build` in `relay/`. It has no protocol
+  dependency and needs no token.
+
+GitHub Actions cannot be run locally; reproduce the jobs with:
+
+```bash
+cd phone-app && ./gradlew :app:assembleDebug :app:testDebugUnitTest
+cd relay && ./gradlew build
+```
 
 ## Related documentation
 

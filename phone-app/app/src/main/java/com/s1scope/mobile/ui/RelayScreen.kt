@@ -1,5 +1,6 @@
 package com.s1scope.mobile.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,8 +23,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -31,6 +38,8 @@ import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.sync.SyncPhase
 import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncedSummary
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Minimal relay settings and sync status. Relay records arrive over the
@@ -87,11 +96,11 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     onCheckedChange = { viewModel.relayEnabled = it },
                 )
                 Text(
-                    "Phone id (routing only): ${viewModel.relayPhoneId}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
+                    "Phone ID",
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                PhoneIdRow(viewModel.relayPhoneId)
                 viewModel.relaySettingsError?.let { message ->
                     Text(
                         message,
@@ -154,6 +163,56 @@ private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium)
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+/**
+ * Read-only view of the persisted 16-byte phone id with a copy button. The id
+ * is a routing handle, not a secret key, so showing and copying it is safe.
+ */
+@Composable
+private fun PhoneIdRow(phoneId: String) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_500)
+            copied = false
+        }
+    }
+
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                phoneId,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+            )
+            TextButton(
+                onClick = {
+                    scope.launch {
+                        clipboard.setClipEntry(
+                            ClipEntry(ClipData.newPlainText("Phone ID", phoneId)),
+                        )
+                        copied = true
+                    }
+                },
+            ) {
+                Text(if (copied) "Copied" else "Copy")
+            }
+        }
+        Text(
+            "This ID identifies this phone to the relay. Enter or register it on the scooter " +
+                "under S1Scope Node → Companion settings.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

@@ -50,6 +50,7 @@ data class SyncedSummary(
     val recordCount: Int,
     val firstSequence: Long,
     val lastSequence: Long,
+    val earliestWallClockMillis: Long,
     val latestWallClockMillis: Long,
 )
 

@@ -1,5 +1,6 @@
 package com.s1scope.mobile.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,13 +27,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.data.discovery.DiscoveredScooter
 
 @Composable
 fun ConnectionScreen(
@@ -40,6 +46,12 @@ fun ConnectionScreen(
     onHistory: () -> Unit,
     onRelay: () -> Unit,
 ) {
+    // Discover only while the screen is resumed; manual entry works regardless.
+    LifecycleResumeEffect(Unit) {
+        viewModel.startDiscovery()
+        onPauseOrDispose { viewModel.stopDiscovery() }
+    }
+
     Scaffold { padding ->
         Column(
             modifier = Modifier
@@ -70,6 +82,7 @@ fun ConnectionScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
+                    NearbyScooters(viewModel)
                     OutlinedTextField(
                         value = viewModel.hostInput,
                         onValueChange = { viewModel.hostInput = it },
@@ -193,6 +206,94 @@ fun ConnectionScreen(
                 "The app only reads telemetry from the scooter. Connection settings are stored on this phone.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
+ * mDNS results for `_ola-telemetry._tcp`. Tapping a row only fills the form
+ * below; the key or pairing code is still required, so manual entry stays the
+ * fallback when nothing is found.
+ */
+@Composable
+private fun NearbyScooters(viewModel: AppViewModel) {
+    val discovery by viewModel.discoveryState.collectAsState()
+
+    Text(
+        "Nearby scooters",
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    for (scooter in discovery.scooters) {
+        DiscoveredScooterRow(scooter) { viewModel.useDiscoveredScooter(scooter) }
+    }
+
+    when {
+        discovery.error != null -> Column {
+            Text(
+                discovery.error.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+            TextButton(onClick = viewModel::retryDiscovery) { Text("Search again") }
+        }
+
+        discovery.scooters.isEmpty() && discovery.searching -> SearchingRow()
+
+        discovery.scooters.isEmpty() -> Text(
+            "No scooters found. Make sure the scooter and this phone are on the same " +
+                "Wi-Fi network, or enter the host manually.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        discovery.searching -> SearchingRow()
+    }
+}
+
+@Composable
+private fun SearchingRow() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "Searching on this network…",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun DiscoveredScooterRow(scooter: DiscoveredScooter, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    scooter.serviceName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    "${scooter.host}:${scooter.port}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                "Use",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
             )
         }
     }

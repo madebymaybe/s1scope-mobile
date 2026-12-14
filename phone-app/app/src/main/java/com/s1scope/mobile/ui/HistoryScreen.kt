@@ -14,12 +14,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -33,7 +35,9 @@ import androidx.compose.ui.unit.dp
 import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
+import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncedSummary
+import java.time.LocalDate
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,39 +78,89 @@ fun HistoryScreen(
                 )
             }
 
-            else -> LazyColumn(
-                modifier = Modifier.padding(padding).fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (viewModel.syncedSummaries.isNotEmpty()) {
-                    item {
-                        Text(
-                            "Synced from relay",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    items(viewModel.syncedSummaries, key = { "sync-${it.scooterIdHex}" }) { summary ->
-                        SyncedCard(summary)
-                    }
-                    item { Spacer(Modifier.height(8.dp)) }
+            else -> HistoryList(viewModel, padding, onOpenRide)
+        }
+    }
+}
+
+/** Both sources in one list: synced aggregates first, then rides grouped by day. */
+@Composable
+private fun HistoryList(
+    viewModel: AppViewModel,
+    padding: PaddingValues,
+    onOpenRide: (RideSummary) -> Unit,
+) {
+    val syncedEntries = HistoryGrouping.syncedWithGaps(viewModel.syncedSummaries, viewModel.syncGaps)
+    val dayGroups = HistoryGrouping.groupRidesByDay(viewModel.rideSummaries)
+    val today = LocalDate.now()
+
+    LazyColumn(
+        modifier = Modifier.padding(padding).fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item { SectionTitle("Synced from relay") }
+        if (syncedEntries.isEmpty()) {
+            item { EmptyHint("Nothing synced from the relay yet.") }
+        } else {
+            items(syncedEntries, key = { "sync-${it.summary.scooterIdHex}" }) { entry ->
+                SyncedCard(entry)
+            }
+            if (syncedEntries.any { it.gaps.isNotEmpty() }) {
+                item {
+                    Text(
+                        "Gap markers are advisory relay notices; they never assert that data was lost.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                if (viewModel.rideSummaries.isNotEmpty()) {
-                    item {
-                        Text(
-                            "Rides recorded on this phone",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+            }
+        }
+
+        item { Spacer(Modifier.height(8.dp)) }
+
+        item { SectionTitle("Rides recorded on this phone") }
+        if (dayGroups.isEmpty()) {
+            item { EmptyHint("No rides recorded on this phone yet.") }
+        } else {
+            for (group in dayGroups) {
+                item(key = "day-${group.date}") {
+                    DayHeader(HistoryGrouping.dayLabel(group.date, today))
                 }
-                items(viewModel.rideSummaries, key = { it.id }) { ride ->
+                items(group.rides, key = { it.id }) { ride ->
                     RideCard(ride, onClick = { onOpenRide(ride) })
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+    )
+}
+
+@Composable
+private fun DayHeader(label: String) {
+    Text(
+        label,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(top = 4.dp),
+    )
+}
+
+@Composable
+private fun EmptyHint(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -146,26 +200,71 @@ private fun RideCard(ride: RideSummary, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SyncedCard(summary: SyncedSummary) {
+private fun SyncedCard(entry: SyncedHistoryEntry) {
+    val summary = entry.summary
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
-            Text(
-                "Scooter ${summary.scooterIdHex.take(8)}…",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Scooter ${summary.scooterIdHex.take(8)}…",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "${summary.recordCount} samples",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(Modifier.height(4.dp))
             Text(
-                "${summary.recordCount} records · sequences ${summary.firstSequence}–${summary.lastSequence}",
+                "Sequences ${summary.firstSequence}–${summary.lastSequence}",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "Latest ${formatDateTime(summary.latestWallClockMillis)}",
+                syncedSpan(summary)?.let { "$it · latest ${formatDateTime(summary.latestWallClockMillis)}" }
+                    ?: "Latest ${formatDateTime(summary.latestWallClockMillis)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (entry.gaps.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Recorded gaps",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for (gap in entry.gaps) GapMarker(gap)
+            }
         }
+    }
+}
+
+/** Time between the oldest and newest synced record, or null for a single one. */
+private fun syncedSpan(summary: SyncedSummary): String? =
+    if (summary.latestWallClockMillis > summary.earliestWallClockMillis) {
+        formatDuration(summary.earliestWallClockMillis, summary.latestWallClockMillis)
+    } else {
+        null
+    }
+
+@Composable
+private fun GapMarker(gap: SyncGap) {
+    Surface(
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+    ) {
+        Text(
+            "Gap ${gap.firstSequence}–${gap.lastSequence} · ${gap.reason}",
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onTertiaryContainer,
+        )
     }
 }
 

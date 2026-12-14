@@ -321,7 +321,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                             recordCount = cursor.getInt(1),
                             firstSequence = cursor.getLong(2),
                             lastSequence = cursor.getLong(3),
-                            latestWallClockMillis = cursor.getLong(4),
+                            earliestWallClockMillis = cursor.getLong(4),
+                            latestWallClockMillis = cursor.getLong(5),
                         )
                     )
                 }

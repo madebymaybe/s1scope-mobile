@@ -69,6 +69,7 @@ class InMemorySyncStore(
                 recordCount = rows.size,
                 firstSequence = rows.minOf { it.sequence },
                 lastSequence = rows.maxOf { it.sequence },
+                earliestWallClockMillis = rows.minOf { it.wallClockMillis },
                 latestWallClockMillis = rows.maxOf { it.wallClockMillis },
             )
         }

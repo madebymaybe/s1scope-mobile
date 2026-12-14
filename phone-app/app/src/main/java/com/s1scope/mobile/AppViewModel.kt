@@ -18,6 +18,10 @@ import com.s1scope.mobile.data.ScooterApi
 import com.s1scope.mobile.data.ScooterState
 import com.s1scope.mobile.data.SettingsStore
 import com.s1scope.mobile.data.ValidationResult
+import com.s1scope.mobile.data.discovery.AndroidScooterDiscovery
+import com.s1scope.mobile.data.discovery.DiscoveredScooter
+import com.s1scope.mobile.data.discovery.DiscoveryState
+import com.s1scope.mobile.data.discovery.ScooterDiscovery
 import com.s1scope.mobile.data.sync.RelaySyncClient
 import com.s1scope.mobile.data.sync.RelaySyncConfig
 import com.s1scope.mobile.data.sync.SyncGap
@@ -51,6 +55,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val syncRepository = SyncRepository(database)
     private val relayClient = RelaySyncClient(syncRepository, config = { relayConfig })
     val syncStatus: StateFlow<SyncStatus> get() = relayClient.status
+
+    // LAN discovery of the scooter's `_ola-telemetry._tcp` advert.
+    private val discovery: ScooterDiscovery = AndroidScooterDiscovery(application)
+    val discoveryState: StateFlow<DiscoveryState> get() = discovery.state
 
     // Connection form.
     var hostInput by mutableStateOf("")
@@ -107,6 +115,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private var pollJob: Job? = null
     private var rideId: Long? = null
+    private var discoveryRetryJob: Job? = null
 
     init {
         val saved = settingsStore.load()
@@ -122,6 +131,45 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         relayEnabled = relay.enabled
         relayPhoneId = relay.phoneIdHex
         if (relay.enabled) relayClient.start(viewModelScope)
+    }
+
+    /** Starts the LAN search; the connection screen calls this while resumed. */
+    fun startDiscovery() {
+        discoveryRetryJob?.cancel()
+        discoveryRetryJob = null
+        discovery.start()
+    }
+
+    /** Stops the LAN search and releases its multicast lock. */
+    fun stopDiscovery() {
+        discoveryRetryJob?.cancel()
+        discoveryRetryJob = null
+        discovery.stop()
+    }
+
+    /**
+     * Restarts after an NSD failure. NsdManager completes a stop
+     * asynchronously, so the restart waits briefly instead of racing
+     * FAILURE_ALREADY_ACTIVE.
+     */
+    fun retryDiscovery() {
+        discoveryRetryJob?.cancel()
+        discoveryRetryJob = viewModelScope.launch {
+            discovery.stop()
+            delay(500)
+            discovery.start()
+        }
+    }
+
+    /**
+     * Fills the manual form from a discovered scooter. It deliberately does not
+     * connect: the API key or pairing code is still needed.
+     */
+    fun useDiscoveredScooter(scooter: DiscoveredScooter) {
+        hostInput = scooter.host
+        portInput = scooter.port.toString()
+        connectionError = null
+        healthMessage = null
     }
 
     /** Unauthenticated reachability probe against GET /api/v1/health. */
@@ -330,6 +378,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             historyLoading = true
             rideSummaries = rides.rides()
             syncedSummaries = syncRepository.summariesOnIo()
+            syncGaps = syncRepository.gapsOnIo()
             historyLoading = false
         }
     }
@@ -350,6 +399,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        discovery.stop()
         relayClient.stop()
         pollJob?.cancel()
         val ride = rideId

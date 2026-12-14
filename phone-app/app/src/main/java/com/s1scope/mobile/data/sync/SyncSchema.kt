@@ -90,7 +90,8 @@ object SyncSchema {
     const val SQL_SYNCED_SUMMARIES =
         "SELECT $COL_SCOOTER_ID, COUNT(*) AS record_count, " +
             "MIN($COL_SEQUENCE) AS first_sequence, MAX($COL_SEQUENCE) AS last_sequence, " +
-            "MAX(wall_ms) AS latest_wall FROM $TABLE_RECORDS " +
+            "MIN(wall_ms) AS earliest_wall, MAX(wall_ms) AS latest_wall " +
+            "FROM $TABLE_RECORDS " +
             "GROUP BY $COL_SCOOTER_ID ORDER BY latest_wall DESC"
 }
 
