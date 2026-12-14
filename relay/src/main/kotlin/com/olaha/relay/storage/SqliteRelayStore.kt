@@ -356,6 +356,26 @@ class SqliteRelayStore(
 
     fun recordDelivered(batch: StoredBatch, nowMs: Long = clock()): Unit = lock.withLock {
         checkOpen()
+        recordDeliveredLocked(batch, nowMs)
+    }
+
+    /**
+     * Runs [block] while holding the same lock that serializes [recordAck].
+     *
+     * The delivery path uses this to enqueue a frame and write its delivery
+     * ledger row as one step. Otherwise a fast phone ack could be validated
+     * against a ledger that does not yet contain the batch the phone just
+     * received, and a legitimate ack would be rejected as `invalid_ack`
+     * (CONTRACT_SPEC C4).
+     *
+     * [block] runs while the store is locked and must not block.
+     */
+    fun <T> withDeliveryOrdering(block: () -> T): T = lock.withLock {
+        checkOpen()
+        block()
+    }
+
+    private fun recordDeliveredLocked(batch: StoredBatch, nowMs: Long) {
         connection.prepareStatement(
             """
             INSERT INTO deliveries(scooter_id, phone_id, batch_id, first_sequence, last_sequence, delivered_at_unix_ms)

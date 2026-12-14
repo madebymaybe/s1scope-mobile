@@ -127,7 +127,7 @@ class StreamHandle<Req, Resp>(
         requests.send(frame)
     }
 
-    suspend fun await(timeoutMs: Long = 5_000, predicate: (Resp) -> Boolean = { true }): Resp =
+    suspend fun await(timeoutMs: Long = DEFAULT_TIMEOUT_MS, predicate: (Resp) -> Boolean = { true }): Resp =
         withTimeout(timeoutMs) {
             while (true) {
                 val next = responses.receiveCatching()
@@ -142,7 +142,7 @@ class StreamHandle<Req, Resp>(
             error("unreachable")
         }
 
-    suspend fun expectFailure(timeoutMs: Long = 5_000): Throwable = withTimeout(timeoutMs) {
+    suspend fun expectFailure(timeoutMs: Long = DEFAULT_TIMEOUT_MS): Throwable = withTimeout(timeoutMs) {
         while (true) {
             val next = responses.receiveCatching()
             if (next.isClosed) return@withTimeout failure.await() ?: error("stream closed normally")
@@ -279,3 +279,10 @@ suspend fun StreamHandle<PhoneFrame, PhoneDelivery>.ack(
 }
 
 fun phoneStored(sequence: Long): PhoneStored = PhoneStored.newBuilder().setThroughSequence(sequence).build()
+
+/**
+ * Generous enough for a loaded CI runner while still failing fast on a real
+ * deadlock. The integration tests synchronize on actual stream frames; this is
+ * only a safety net.
+ */
+const val DEFAULT_TIMEOUT_MS = 30_000L

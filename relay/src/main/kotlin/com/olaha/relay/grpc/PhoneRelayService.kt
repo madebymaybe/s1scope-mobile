@@ -178,8 +178,17 @@ class PhoneRelayService(
                             .setKindValue(batch.kind)
                             .build(),
                     ).build()
-                    if (session.outgoing.send(delivery)) {
-                        store.recordDelivered(batch, now)
+                    // Enqueue and record the delivery ledger entry atomically
+                    // with respect to ack validation (see withDeliveryOrdering).
+                    val queued = store.withDeliveryOrdering {
+                        if (session.outgoing.send(delivery)) {
+                            store.recordDelivered(batch, now)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (queued) {
                         session.sentThrough[scooterKey] = batch.lastSequence
                         heldRanges += batch.firstSequence..batch.lastSequence
                         metrics.batchesDelivered.incrementAndGet()
