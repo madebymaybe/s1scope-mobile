@@ -1,0 +1,323 @@
+package com.s1scope.mobile.data.sync
+
+import com.google.protobuf.ByteString
+import com.olaha.sync.v1.DeliveryGap
+import com.olaha.sync.v1.EncryptedBatch
+import com.olaha.sync.v1.PhoneDelivery
+import com.olaha.sync.v1.PhoneFrame
+import com.olaha.sync.v1.PhoneHello
+import com.olaha.sync.v1.RelayAuthentication
+import com.olaha.sync.v1.StoredAck
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import kotlin.math.max
+
+/**
+ * Phone half of the sync pipeline: node -> relay -> phone.
+ *
+ * Responsibilities:
+ * - Dial the configured relay and keep the phone-initiated `PhoneRelay.Connect`
+ *   stream open: `PhoneHello`, the authentication placeholder, then deliveries.
+ * - Decode each `EncryptedBatch` with the protocol's dev envelope, dedupe by
+ *   (scooter_id, sequence) through the durable ledger, and acknowledge the
+ *   contiguous stored watermark only after the store has committed.
+ * - Record advisory `DeliveryGap`s for display. A gap never advances the
+ *   watermark and is never treated as terminal loss.
+ * - Reconnect with jittered exponential backoff. Batches are processed one at a
+ *   time and nothing payload-shaped is retained or logged.
+ *
+ * The relay is untrusted for the authenticity of the data it routes
+ * (ADR-0004): this client only relies on it for transport, and acks are
+ * advisory until the end-to-end authenticator exists.
+ */
+class RelaySyncClient(
+    private val store: SyncStore,
+    private val config: () -> RelaySyncConfig,
+    private val transportFactory: (RelaySyncConfig) -> RelayTransport = {
+        GrpcRelayTransport(it.host, it.port, it.tls)
+    },
+    private val backoff: Backoff = Backoff(),
+    private val sleeper: suspend (Long) -> Unit = { delay(it) },
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    private val _status = MutableStateFlow(SyncStatus())
+    val status: StateFlow<SyncStatus> = _status.asStateFlow()
+
+    @Volatile
+    private var job: Job? = null
+
+    fun isRunning(): Boolean = job?.isActive == true
+
+    /**
+     * Launches the reconnect loop in its own supervisor subtree of [scope], so
+     * a sync failure cannot cancel the LAN telemetry work.
+     *
+     * @return true when a coroutine was launched.
+     */
+    fun start(scope: CoroutineScope): Boolean {
+        if (job?.isActive == true) return false
+        val cfg = config()
+        if (!cfg.isConfigured()) {
+            update { it.copy(running = false, connected = false, phase = SyncPhase.DISABLED) }
+            return false
+        }
+        val supervisor = SupervisorJob(scope.coroutineContext[Job])
+        val childScope = CoroutineScope(
+            scope.coroutineContext + supervisor + CoroutineName("relay-sync")
+        )
+        job = childScope.launch(dispatcher) { runLoop() }
+        return true
+    }
+
+    fun stop() {
+        job?.cancel()
+        job = null
+    }
+
+    // --- reconnect loop ---------------------------------------------------
+
+    private suspend fun runLoop() {
+        val existingGaps = runCatching { store.gapCount() }.getOrDefault(0)
+        update {
+            it.copy(
+                running = true,
+                phase = SyncPhase.CONNECTING,
+                lastError = null,
+                gapCount = existingGaps,
+            )
+        }
+        var attempt = 0
+        try {
+            while (currentCoroutineContext().isActive) {
+                val cfg = config()
+                if (!cfg.isConfigured()) {
+                    update { it.copy(phase = SyncPhase.DISABLED, connected = false) }
+                    return
+                }
+                try {
+                    transportFactory(cfg).use { transport ->
+                        transport.connect().use { connection -> runSession(connection) }
+                    }
+                    // A stream that ended cleanly still reconnects, but does
+                    // not escalate the backoff.
+                    attempt = 0
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    update {
+                        it.copy(
+                            connected = false,
+                            lastError = describe(error),
+                            consecutiveFailures = it.consecutiveFailures + 1,
+                        )
+                    }
+                }
+                val delayMs = retryDelayMillis(attempt++)
+                update {
+                    it.copy(
+                        connected = false,
+                        phase = SyncPhase.BACKOFF,
+                        nextRetryInMs = delayMs,
+                    )
+                }
+                sleeper(delayMs)
+            }
+        } finally {
+            update {
+                it.copy(
+                    running = false,
+                    connected = false,
+                    phase = SyncPhase.STOPPED,
+                    nextRetryInMs = null,
+                )
+            }
+        }
+    }
+
+    // --- one stream -------------------------------------------------------
+
+    /**
+     * Runs one relay stream to completion (or failure). Kept internal so tests
+     * can drive it against a fake in-process relay without the reconnect loop.
+     */
+    internal suspend fun runSession(connection: RelayConnection) = coroutineScope {
+        val cfg = config()
+        val phoneId = cfg.phoneIdBytes()
+            ?: throw IllegalStateException("phone id is not a 16-byte hex id")
+        val challenge = CompletableDeferred<Unit>()
+        // Highest watermark already acknowledged on this stream, per scooter.
+        val acked = HashMap<String, Long>()
+
+        update { it.copy(phase = SyncPhase.AUTHENTICATING, connected = false) }
+
+        val sender = launch {
+            connection.send(helloFrame(phoneId))
+            withTimeout(AUTH_TIMEOUT_MS) { challenge.await() }
+            connection.send(authenticationFrame())
+            update { it.copy(phase = SyncPhase.SYNCING, connected = true) }
+        }
+
+        try {
+            connection.deliveries().collect { delivery ->
+                when (delivery.deliveryCase) {
+                    PhoneDelivery.DeliveryCase.CHALLENGE -> challenge.complete(Unit)
+
+                    PhoneDelivery.DeliveryCase.BATCH ->
+                        handleBatch(delivery.batch, connection, acked)
+
+                    PhoneDelivery.DeliveryCase.GAP -> handleGap(delivery.gap)
+
+                    PhoneDelivery.DeliveryCase.DELIVERY_NOT_SET -> Unit
+                }
+            }
+        } finally {
+            sender.cancel()
+            update { it.copy(connected = false) }
+        }
+    }
+
+    private suspend fun handleBatch(
+        batch: EncryptedBatch,
+        connection: RelayConnection,
+        acked: MutableMap<String, Long>,
+    ) {
+        val records = try {
+            EnvelopeDecoder.decode(batch)
+        } catch (error: Exception) {
+            // Never acknowledge something we could not store. The relay keeps
+            // the ciphertext and may redeliver it.
+            update { it.copy(decodeErrors = it.decodeErrors + 1) }
+            return
+        }
+        if (records.isEmpty()) return
+
+        // Durable first: this call commits every accepted record and the
+        // advanced watermark before it returns.
+        val result = store.recordBatch(records)
+
+        update {
+            it.copy(
+                batchesReceived = it.batchesReceived + 1,
+                recordsStored = it.recordsStored + result.inserted,
+                duplicates = it.duplicates + result.duplicates,
+            )
+        }
+
+        for (watermark in result.watermarks) {
+            val key = Hex.encode(watermark.scooterId)
+            if (watermark.throughSequence <= (acked[key] ?: 0L)) continue
+            connection.send(storedAckFrame(watermark))
+            acked[key] = watermark.throughSequence
+            update {
+                it.copy(
+                    acksSent = it.acksSent + 1,
+                    lastThroughSequence = max(it.lastThroughSequence, watermark.throughSequence),
+                )
+            }
+        }
+    }
+
+    private fun handleGap(gap: DeliveryGap) {
+        val recorded = store.recordGap(
+            SyncGap(
+                scooterIdHex = Hex.encode(gap.scooterId.toByteArray()),
+                firstSequence = gap.firstMissingSequence,
+                lastSequence = gap.lastMissingSequence,
+                reason = gap.reason,
+                receivedAt = clock(),
+            )
+        )
+        // Advisory only: no watermark is touched here.
+        update {
+            it.copy(
+                gapsRecorded = it.gapsRecorded + if (recorded) 1 else 0,
+                gapCount = store.gapCount(),
+            )
+        }
+    }
+
+    // --- frames -----------------------------------------------------------
+
+    private fun helloFrame(phoneId: ByteArray): PhoneFrame = PhoneFrame.newBuilder()
+        .setHello(
+            PhoneHello.newBuilder()
+                .setProtocolVersion(PROTOCOL_VERSION)
+                .setPhoneId(ByteString.copyFrom(phoneId))
+                // TODO(security): identity_public_key is part of the pending
+                // end-to-end security review. The dev relay routes on the id.
+                .setIdentityPublicKey(ByteString.EMPTY)
+                .build()
+        )
+        .build()
+
+    private fun authenticationFrame(): PhoneFrame = PhoneFrame.newBuilder()
+        .setAuthentication(
+            RelayAuthentication.newBuilder()
+                // TODO(security): placeholder challenge response. It proves
+                // nothing; the real nonce/tag construction is pending review.
+                .setChallengeResponseNonce(ByteString.copyFrom(DEV_CHALLENGE_RESPONSE))
+                .build()
+        )
+        .build()
+
+    private fun storedAckFrame(watermark: ScooterWatermark): PhoneFrame = PhoneFrame.newBuilder()
+        .setStoredAck(
+            StoredAck.newBuilder()
+                .setScooterId(ByteString.copyFrom(watermark.scooterId))
+                .setThroughSequence(watermark.throughSequence)
+                // TODO(security): ack_authenticator is pending the end-to-end
+                // security review. The relay forwards it opaquely and must not
+                // be trusted for ack authenticity.
+                .build()
+        )
+        .build()
+
+    // --- helpers ----------------------------------------------------------
+
+    /** Jittered exponential backoff with the reconnect floor applied. */
+    internal fun retryDelayMillis(attempt: Int): Long =
+        max(backoff.delayMillis(attempt), MIN_RETRY_DELAY_MS)
+
+    private fun update(transform: (SyncStatus) -> SyncStatus) {
+        _status.update(transform)
+    }
+
+    /** Error text only; never message or payload contents. */
+    private fun describe(error: Throwable): String =
+        (error.message ?: error.javaClass.simpleName).take(MAX_ERROR_LENGTH)
+
+    companion object {
+        /** Matches the relay's supported contract version (ProtocolVersions). */
+        const val PROTOCOL_VERSION: Int = 1
+
+        /**
+         * DEV placeholder. No authentication construction exists yet
+         * (CONTRACT_SPEC §3.5, pending security review); the development relay
+         * only requires a non-empty field.
+         */
+        private val DEV_CHALLENGE_RESPONSE = "dev-auth-placeholder".toByteArray()
+
+        private const val AUTH_TIMEOUT_MS = 30_000L
+        private const val MAX_ERROR_LENGTH = 200
+
+        /** Never reconnect faster than this, even at jitter 0. */
+        private const val MIN_RETRY_DELAY_MS = 1_000L
+    }
+}

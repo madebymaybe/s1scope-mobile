@@ -1,0 +1,22 @@
+# Local/self-hosted relay. Plaintext gRPC is for development only: terminate
+# TLS here (set OLA_RELAY_TLS_CERT/KEY) or put a TLS reverse proxy in front
+# before letting scooters/phones reach it. The published port is bound to
+# loopback; change to 0.0.0.0 (or a LAN address) deliberately.
+services:
+  relay:
+    build: .
+    ports:
+      - "127.0.0.1:50051:50051"
+    volumes:
+      - relay-data:/data
+    environment:
+      OLA_RELAY_LISTEN_HOST: 0.0.0.0
+      OLA_RELAY_DATA_DIR: /data
+      OLA_RELAY_TTL_SECONDS: "259200"
+      OLA_RELAY_PER_SCOOTER_QUOTA_MIB: "128"
+      OLA_RELAY_GLOBAL_CAP_MIB: "10240"
+      # OLA_RELAY_TLS_CERT: /certs/relay.crt
+      # OLA_RELAY_TLS_KEY: /certs/relay.key
+
+volumes:
+  relay-data:

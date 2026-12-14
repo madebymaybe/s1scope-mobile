@@ -1,0 +1,178 @@
+package com.s1scope.mobile.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.data.sync.SyncPhase
+import com.s1scope.mobile.data.sync.SyncStatus
+import com.s1scope.mobile.data.sync.SyncedSummary
+
+/**
+ * Minimal relay settings and sync status. Relay records arrive over the
+ * outbound `PhoneRelay.Connect` stream; the phone never listens for the relay.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
+    val status by viewModel.syncStatus.collectAsState()
+    LaunchedEffect(Unit) { viewModel.loadSyncHistory() }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Relay sync") },
+                navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
+            )
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .padding(padding)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SectionCard("Relay endpoint") {
+                OutlinedTextField(
+                    value = viewModel.relayHostInput,
+                    onValueChange = { viewModel.relayHostInput = it },
+                    label = { Text("Relay host") },
+                    placeholder = { Text("127.0.0.1") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = viewModel.relayPortInput,
+                    onValueChange = { viewModel.relayPortInput = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                ToggleRow(
+                    label = "TLS transport",
+                    checked = viewModel.relayTls,
+                    onCheckedChange = { viewModel.relayTls = it },
+                )
+                ToggleRow(
+                    label = "Enable relay sync",
+                    checked = viewModel.relayEnabled,
+                    onCheckedChange = { viewModel.relayEnabled = it },
+                )
+                Text(
+                    "Phone id (routing only): ${viewModel.relayPhoneId}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                viewModel.relaySettingsError?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Button(
+                    onClick = viewModel::saveRelaySettings,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (viewModel.relayEnabled) "Save & connect" else "Save")
+                }
+            }
+
+            SectionCard("Sync status") {
+                SignalList(statusItems(status))
+            }
+
+            if (viewModel.syncedSummaries.isNotEmpty()) {
+                SectionCard("Synced history") {
+                    for (summary in viewModel.syncedSummaries) {
+                        Text(
+                            "${summary.scooterIdHex.take(8)}… · ${summary.recordCount} records " +
+                                "· seq ${summary.firstSequence}–${summary.lastSequence}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+
+            if (viewModel.syncGaps.isNotEmpty()) {
+                SectionCard("Advisory gaps") {
+                    for (gap in viewModel.syncGaps) {
+                        Text(
+                            "${gap.scooterIdHex.take(8)}… · ${gap.firstSequence}–${gap.lastSequence} " +
+                                "· ${gap.reason}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+
+            Text(
+                "A relay gap is advisory: it never advances the stored watermark and never " +
+                    "asserts loss. Acks are sent only after records are stored durably.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun statusItems(status: SyncStatus): List<Pair<String, String>> = buildList {
+    add(
+        "Connection" to when {
+            status.connected -> "Connected"
+            status.phase == SyncPhase.BACKOFF -> "Reconnecting"
+            status.running -> "Starting"
+            else -> "Stopped"
+        }
+    )
+    add("Phase" to status.phase.name.lowercase().replace('_', ' '))
+    add("Last sequence" to status.lastThroughSequence.toString())
+    add("Gap count" to status.gapCount.toString())
+    add("Records stored" to status.recordsStored.toString())
+    add("Duplicates skipped" to status.duplicates.toString())
+    add("Acks sent" to status.acksSent.toString())
+    add("Decode errors" to status.decodeErrors.toString())
+    status.nextRetryInMs?.let { add("Next retry" to "${it} ms") }
+    status.lastError?.let { add("Last error" to it) }
+}

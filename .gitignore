@@ -1,0 +1,26 @@
+# Gradle / Kotlin
+.gradle/
+.kotlin/
+build/
+
+# Local Android SDK path (machine-specific)
+local.properties
+
+# IDE
+.idea/
+*.iml
+
+# Relay runtime data and configuration (see relay/relay.conf.example)
+relay-data/
+*.db
+*.db-wal
+*.db-shm
+relay.conf
+
+# Tooling
+.opencode/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

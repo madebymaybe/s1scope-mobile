@@ -1,0 +1,77 @@
+package com.s1scope.mobile.data.sync
+
+/**
+ * JVM stand-in for the Android ledger with the same contract: records are keyed
+ * by (scooter_id, sequence), duplicates are ignored, and the watermark only
+ * moves across a contiguous run. `recordBatch` also mirrors the production
+ * ordering guarantee by completing only after the records are visible.
+ */
+class InMemorySyncStore(
+    /** Shared with the fake relay so ack-after-store ordering is observable. */
+    val events: MutableList<String> = mutableListOf(),
+) : SyncStore {
+    private val records = LinkedHashMap<String, SyncedRecord>()
+    private val watermarks = HashMap<String, Long>()
+    private val gapRows = LinkedHashMap<String, SyncGap>()
+
+    var failNextBatch = false
+    var batchCalls = 0
+        private set
+    var lastEvent: String? = null
+        private set
+
+    override fun recordBatch(records: List<SyncedRecord>): BatchStoreResult {
+        batchCalls++
+        if (failNextBatch) {
+            failNextBatch = false
+            events += "batch-failed"
+            throw IllegalStateException("storage failed")
+        }
+        var inserted = 0
+        val scooters = LinkedHashMap<String, ByteArray>()
+        for (record in records) {
+            val hex = Hex.encode(record.scooterId)
+            val key = "$hex:${record.sequence}"
+            if (this.records.putIfAbsent(key, record) == null) inserted++
+            scooters.putIfAbsent(hex, record.scooterId)
+        }
+        val result = scooters.map { (hex, id) ->
+            val from = watermarks[hex] ?: 0L
+            val sequences = this.records.values
+                .filter { Hex.encode(it.scooterId) == hex }
+                .map { it.sequence }
+            val next = ContiguousWatermark.advance(from, sequences)
+            if (next != from) watermarks[hex] = next
+            ScooterWatermark(id, next)
+        }
+        lastEvent = "stored:$inserted"
+        events += lastEvent!!
+        return BatchStoreResult(inserted, records.size - inserted, result)
+    }
+
+    override fun recordGap(gap: SyncGap): Boolean {
+        val key = "${gap.scooterIdHex}:${gap.firstSequence}:${gap.lastSequence}:${gap.reason}"
+        val added = gapRows.putIfAbsent(key, gap) == null
+        if (added) events += "gap:${gap.firstSequence}-${gap.lastSequence}"
+        return added
+    }
+
+    override fun gaps(limit: Int): List<SyncGap> = gapRows.values.toList().take(limit)
+
+    override fun gapCount(): Int = gapRows.size
+
+    override fun watermark(scooterId: ByteArray): Long = watermarks[Hex.encode(scooterId)] ?: 0L
+
+    override fun syncedSummaries(): List<SyncedSummary> =
+        records.values.groupBy { Hex.encode(it.scooterId) }.map { (hex, rows) ->
+            SyncedSummary(
+                scooterIdHex = hex,
+                recordCount = rows.size,
+                firstSequence = rows.minOf { it.sequence },
+                lastSequence = rows.maxOf { it.sequence },
+                latestWallClockMillis = rows.maxOf { it.wallClockMillis },
+            )
+        }
+
+    fun storedCount(): Int = records.size
+}

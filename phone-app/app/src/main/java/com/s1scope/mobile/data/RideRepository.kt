@@ -1,0 +1,23 @@
+package com.s1scope.mobile.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Off-main-thread access to the ride log. */
+class RideRepository(private val database: RideDatabase) {
+
+    suspend fun startRide(host: String, at: Long = System.currentTimeMillis()): Long =
+        withContext(Dispatchers.IO) { database.insertRide(host, at) }
+
+    suspend fun appendSample(rideId: Long, state: ScooterState, at: Long = System.currentTimeMillis()) =
+        withContext(Dispatchers.IO) { database.insertSample(rideId, state, at) }
+
+    suspend fun finishRide(rideId: Long, at: Long = System.currentTimeMillis()) =
+        withContext(Dispatchers.IO) { database.closeRide(rideId, at) }
+
+    suspend fun rides(): List<RideSummary> =
+        withContext(Dispatchers.IO) { database.queryRides() }
+
+    suspend fun samples(rideId: Long): List<RideSample> =
+        withContext(Dispatchers.IO) { database.querySamples(rideId) }
+}

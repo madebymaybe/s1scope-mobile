@@ -1,0 +1,8 @@
+.gradle/
+.kotlin/
+build/
+relay-data/
+*.db
+*.db-wal
+*.db-shm
+relay.conf

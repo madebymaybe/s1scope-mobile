@@ -1,0 +1,40 @@
+# Ola relay example configuration.
+# Copy to relay.conf and adjust. Every key can also be set through the
+# environment variable shown in parentheses (see README).
+
+# Bind address and port (OLA_RELAY_LISTEN_HOST / OLA_RELAY_LISTEN_PORT).
+# The default is loopback only. Use 0.0.0.0 only on a trusted LAN and only
+# with TLS configured.
+listen_host = 127.0.0.1
+listen_port = 50051
+
+# Where the SQLite database and ciphertext files live (OLA_RELAY_DATA_DIR).
+data_dir = relay-data
+
+# Optional TLS. Both must be set together (OLA_RELAY_TLS_CERT / OLA_RELAY_TLS_KEY).
+# Without them the relay speaks plaintext gRPC: acceptable for local development
+# only, never for a network-reachable deployment.
+# tls_cert = certs/relay.crt
+# tls_key = certs/relay.key
+
+# Ciphertext lifetime (OLA_RELAY_TTL_SECONDS). Expiry is advisory-only.
+ttl_seconds = 259200
+
+# Per-scooter stored-bytes quota (OLA_RELAY_PER_SCOOTER_QUOTA_MIB).
+per_scooter_quota_mib = 128
+
+# Operator global storage cap (OLA_RELAY_GLOBAL_CAP_MIB).
+global_cap_mib = 10240
+
+# Largest accepted ciphertext / gRPC message.
+max_batch_bytes = 1048576
+max_message_bytes = 4194304
+
+# Stream handshake deadline and background intervals.
+auth_deadline_seconds = 30
+reaper_interval_seconds = 60
+metrics_log_interval_seconds = 300
+
+# Relay identity advertised in RelayChallenge (16 bytes hex recommended).
+# Empty means "not configured yet" and is a placeholder until relay auth lands.
+# relay_id_hex = 00112233445566778899aabbccddeeff

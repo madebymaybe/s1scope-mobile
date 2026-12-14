@@ -1,0 +1,281 @@
+package com.s1scope.mobile.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.data.ScooterState
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TelemetryScreen(
+    viewModel: AppViewModel,
+    onHistory: () -> Unit,
+) {
+    // Poll only while the screen is actually resumed (visible and in front).
+    LifecycleResumeEffect(Unit) {
+        viewModel.startPolling()
+        onPauseOrDispose { viewModel.stopPolling() }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Live telemetry") },
+                actions = {
+                    TextButton(onClick = onHistory) { Text("History") }
+                    TextButton(onClick = { viewModel.disconnect() }) { Text("Disconnect") }
+                },
+            )
+        },
+    ) { padding ->
+        val state = viewModel.scooterState
+        LazyColumn(
+            modifier = Modifier.padding(padding).fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item { ConnectionCard(viewModel) }
+            if (state == null) {
+                item {
+                    SectionCard("Waiting") {
+                        Text(
+                            "Waiting for the first sample…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                item { OverviewCard(state) }
+                item { SectionCard("Battery") { SignalList(batteryItems(state)) } }
+                item { SectionCard("Charging") { SignalList(chargingItems(state)) } }
+                item { SectionCard("Temperatures") { SignalList(temperatureItems(state)) } }
+                item { SectionCard("Vehicle") { SignalList(vehicleItems(state)) } }
+                item { SectionCard("Ride link") { SignalList(linkItems(state)) } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionCard(viewModel: AppViewModel) {
+    val state = viewModel.scooterState
+    val (label, color) = when {
+        viewModel.lastPollFailed -> "Reconnecting…" to MaterialTheme.colorScheme.error
+        state?.telemetryStatus == "active" -> "Connected · streaming" to Color(0xFF1B8A5A)
+        state?.telemetryStatus == "vehicle_asleep" ->
+            "Connected · vehicle asleep" to Color(0xFFB26A00)
+        else -> "Connected · waiting for data" to MaterialTheme.colorScheme.tertiary
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill(label, color)
+                Text(
+                    "${viewModel.activeHost}:${viewModel.activePort}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Updated ${viewModel.lastPollAt?.let(::formatTime) ?: "–"}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                state?.framesPerSecond?.let {
+                    Text("$it frames/s", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (viewModel.lastPollFailed) {
+                viewModel.connectionError?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverviewCard(state: ScooterState) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Row(Modifier.fillMaxWidth()) {
+                MetricTile(
+                    label = "Speed",
+                    value = state.speedKmh?.let(::wholeNumber) ?: "–",
+                    unit = "km/h",
+                    modifier = Modifier.weight(1f),
+                )
+                MetricTile(
+                    label = "Battery",
+                    value = state.batteryPercent?.let(::wholeNumber) ?: "–",
+                    unit = "%",
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(Modifier.fillMaxWidth()) {
+                MetricTile(
+                    label = "Range",
+                    value = state.rangeKm?.let(::oneDecimal) ?: "–",
+                    unit = "km",
+                    modifier = Modifier.weight(1f),
+                )
+                MetricTile(
+                    label = "Odometer",
+                    value = state.odometerKm?.let(::wholeNumber) ?: "–",
+                    unit = "km",
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricTile(
+    label: String,
+    value: String,
+    unit: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                value,
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                unit,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+        }
+    }
+}
+
+private fun MutableList<Pair<String, String>>.metric(
+    label: String,
+    value: Double?,
+    suffix: String = "",
+    decimals: Int = 1,
+) {
+    if (value != null) add(label to "%.${decimals}f%s".format(value, suffix))
+}
+
+private fun MutableList<Pair<String, String>>.flag(
+    label: String,
+    value: Boolean?,
+    trueText: String = "Yes",
+    falseText: String = "No",
+) {
+    if (value != null) add(label to if (value) trueText else falseText)
+}
+
+private fun batteryItems(state: ScooterState): List<Pair<String, String>> =
+    buildList {
+        metric("State of charge", state.batteryPercent, " %", 1)
+        state.batteryPercentSource?.let { add("SoC source" to it) }
+        metric("Battery health", state.batteryHealthPercent, " %", 1)
+        metric("Pack voltage", state.packVoltage, " V", 1)
+        metric("Battery current", state.batteryCurrent, " A", 2)
+        metric("Motor current", state.motorCurrent, " A", 2)
+        metric("Cell voltage min", state.cellVoltageMinV, " V", 3)
+        metric("Cell voltage max", state.cellVoltageMaxV, " V", 3)
+        metric("Cell delta", state.cellVoltageDeltaMv, " mV", 0)
+        metric("Range eco", state.rangeEcoKm, " km", 1)
+        metric("Range sport", state.rangeSportKm, " km", 1)
+    }
+
+private fun chargingItems(state: ScooterState): List<Pair<String, String>> =
+    buildList {
+        flag("Charging", state.charging)
+        flag("Charger plugged in", state.chargerPluggedIn)
+        metric("Charging power", state.chargingPowerW, " W", 0)
+        metric("Charging current", state.chargingCurrentA, " A", 2)
+        metric("Charging voltage", state.chargingVoltageV, " V", 1)
+        metric("Charging rate", state.chargingRatePercent, " %", 0)
+        metric("Time to 80% (slow)", state.chargeTimeTo80SlowMin, " min", 0)
+        metric("Time to full (slow)", state.chargeTimeToFullSlowMin, " min", 0)
+    }
+
+private fun temperatureItems(state: ScooterState): List<Pair<String, String>> =
+    buildList {
+        metric("Motor", state.motorTemperatureC, " °C", 1)
+        metric("Controller", state.controllerTemperatureC, " °C", 1)
+        metric("Pack", state.packTemperatureC, " °C", 1)
+        metric("Pack min", state.packTemperatureMinC, " °C", 1)
+        metric("Pack max", state.packTemperatureMaxC, " °C", 1)
+        metric("PDU", state.pduTemperatureC, " °C", 1)
+        metric("Balancing", state.balancingTemperatureC, " °C", 1)
+    }
+
+private fun vehicleItems(state: ScooterState): List<Pair<String, String>> =
+    buildList {
+        flag("Locked", state.locked)
+        flag("Side stand", state.sideStandUp, trueText = "Up", falseText = "Down")
+        flag("Front brake", state.frontBrakePressed, trueText = "Pressed", falseText = "Released")
+        flag("Rear brake", state.rearBrakePressed, trueText = "Pressed", falseText = "Released")
+        state.vehicleState?.let { add("Vehicle state" to it) }
+        add("Faults" to if (state.faults.isEmpty()) "None" else state.faults.joinToString(", "))
+    }
+
+private fun linkItems(state: ScooterState): List<Pair<String, String>> =
+    buildList {
+        state.host?.let { add("Reported host" to it) }
+        state.framesPerSecond?.let { add("Frames/s" to it.toString()) }
+        state.canPacketsTotal?.let { add("CAN packets" to it.toString()) }
+        state.decodedFramesTotal?.let { add("Decoded frames" to it.toString()) }
+        state.lastRawFrameId?.let { add("Last frame id" to it) }
+        state.lastVehicleFrameAt?.let { add("Last vehicle frame" to it) }
+        state.appVersion?.let { version ->
+            add("Service version" to (state.buildNumber?.let { "$version ($it)" } ?: version))
+        }
+        state.updatedAt?.let { add("Scooter updated at" to it) }
+    }

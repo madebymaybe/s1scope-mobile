@@ -1,0 +1,78 @@
+package com.s1scope.mobile.data.sync
+
+/**
+ * One telemetry record decoded from a relay batch, ready for durable storage.
+ *
+ * [payload] is the canonical record body ([com.olaha.protocol.RecordCodec.encodeBody])
+ * so nothing is lost even when this app does not understand a field yet. The
+ * flattened columns are convenience copies for the history UI.
+ */
+data class SyncedRecord(
+    val scooterId: ByteArray,
+    val sequence: Long,
+    val kind: Int,
+    val monotonicNanos: Long,
+    val wallClockMillis: Long,
+    val payload: ByteArray,
+    val speedKmh: Double? = null,
+    val batteryPercent: Double? = null,
+    val packVoltage: Double? = null,
+)
+
+/** Contiguous, durably stored watermark for one scooter. */
+data class ScooterWatermark(
+    val scooterId: ByteArray,
+    val throughSequence: Long,
+)
+
+/** Outcome of storing one decoded batch. */
+data class BatchStoreResult(
+    val inserted: Int,
+    val duplicates: Int,
+    val watermarks: List<ScooterWatermark>,
+)
+
+/**
+ * An advisory relay gap. It is recorded for display only: it never advances a
+ * watermark and never asserts loss (ADR-0004).
+ */
+data class SyncGap(
+    val scooterIdHex: String,
+    val firstSequence: Long,
+    val lastSequence: Long,
+    val reason: String,
+    val receivedAt: Long,
+)
+
+/** Aggregated synced history per scooter for the history screen. */
+data class SyncedSummary(
+    val scooterIdHex: String,
+    val recordCount: Int,
+    val firstSequence: Long,
+    val lastSequence: Long,
+    val latestWallClockMillis: Long,
+)
+
+enum class SyncPhase { DISABLED, CONNECTING, AUTHENTICATING, SYNCING, BACKOFF, STOPPED }
+
+/**
+ * Observable sync status. [lastThroughSequence] is the highest watermark this
+ * phone has acknowledged in the current process; [gapCount] counts recorded
+ * advisory gaps, not losses.
+ */
+data class SyncStatus(
+    val running: Boolean = false,
+    val connected: Boolean = false,
+    val phase: SyncPhase = SyncPhase.DISABLED,
+    val lastError: String? = null,
+    val consecutiveFailures: Int = 0,
+    val nextRetryInMs: Long? = null,
+    val batchesReceived: Long = 0,
+    val recordsStored: Long = 0,
+    val duplicates: Long = 0,
+    val acksSent: Long = 0,
+    val lastThroughSequence: Long = 0,
+    val gapsRecorded: Long = 0,
+    val gapCount: Int = 0,
+    val decodeErrors: Long = 0,
+)

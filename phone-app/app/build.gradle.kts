@@ -1,0 +1,112 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.protobuf")
+}
+
+// gRPC/protobuf versions kept in step with relay/ and scooter-service/.
+val grpcVersion = "1.85.1"
+val grpcKotlinVersion = "1.5.0"
+val protobufVersion = "4.36.2"
+
+android {
+    namespace = "com.s1scope.mobile"
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "com.s1scope.mobile"
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0"
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+
+    testOptions {
+        // org.json comes from the stubbed android.jar in JVM tests; the test
+        // dependency below supplies the real implementation.
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_11)
+    }
+}
+
+dependencies {
+    // 2026.09.00 (Compose 1.12.1) is the newest BOM that builds against the
+    // installed android-37.0 platform; 1.13.x requires compileSdk 37.1.
+    // Shared record schema / dev envelope, substituted from the ../protocol included build.
+    implementation("com.olaha:OlaCompanionProtocol")
+
+    // Relay sync: sync.proto stubs (lite runtime) and the OkHttp gRPC transport.
+    implementation("com.google.protobuf:protobuf-javalite:$protobufVersion")
+    implementation("com.google.protobuf:protobuf-kotlin-lite:$protobufVersion")
+    implementation("io.grpc:grpc-okhttp:$grpcVersion")
+    implementation("io.grpc:grpc-protobuf-lite:$grpcVersion")
+    implementation("io.grpc:grpc-stub:$grpcVersion")
+    implementation("io.grpc:grpc-kotlin-stub:$grpcKotlinVersion")
+
+    val composeBom = platform("androidx.compose:compose-bom:2026.09.00")
+    implementation(composeBom)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+
+    debugImplementation(composeBom)
+    debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
+    // Real org.json for the JVM unit tests instead of the stubbed android.jar.
+    testImplementation("org.json:json:20250517")
+    // In-process gRPC transport for the fake-relay integration test.
+    testImplementation("io.grpc:grpc-inprocess:$grpcVersion")
+    // Real SQLite on the JVM so the sync ledger's unique index and watermark
+    // query are exercised without Robolectric.
+    testImplementation("org.xerial:sqlite-jdbc:3.55.0.0")
+}
+
+protobuf {
+    protoc { artifact = "com.google.protobuf:protoc:$protobufVersion" }
+    plugins {
+        create("grpc") { artifact = "io.grpc:protoc-gen-grpc-java:$grpcVersion" }
+        create("grpckotlin") {
+            artifact = "io.grpc:protoc-gen-grpc-kotlin:$grpcKotlinVersion:jdk8@jar"
+        }
+    }
+    generateProtoTasks {
+        all().forEach { task ->
+            task.plugins {
+                create("grpc") { option("lite") }
+                create("grpckotlin") { option("lite") }
+            }
+            task.builtins {
+                create("java") { option("lite") }
+                create("kotlin") { option("lite") }
+            }
+        }
+    }
+}
