@@ -65,7 +65,7 @@ data class SyncedSummary(
 enum class SyncPhase { DISABLED, CONNECTING, AUTHENTICATING, SYNCING, BACKOFF, STOPPED, ERROR }
 
 /** Why the client is reconnecting; drives the friendly state on the relay screen. */
-enum class ReconnectReason { NETWORK_CHANGE, STREAM_ENDED, TRANSIENT_ERROR, SUPERSEDED }
+enum class ReconnectReason { NETWORK_CHANGE, DISCOVERY_CHANGED, STREAM_ENDED, TRANSIENT_ERROR, SUPERSEDED }
 
 /**
  * Observable sync status. [lastThroughSequence] is the highest watermark this
@@ -75,6 +75,12 @@ enum class ReconnectReason { NETWORK_CHANGE, STREAM_ENDED, TRANSIENT_ERROR, SUPE
  * [lastError] is a friendly, user-facing message for a terminal problem only.
  * Transient reconnect states are described by [reconnectReason], and the
  * technical detail of every failure goes to the log, never to this state.
+ *
+ * [transportKind], [endpointHost] and [endpointPort] describe the endpoint of
+ * the current (or most recent) attempt, e.g. the local scooter on
+ * `192.168.29.93:50052` or the relay fallback. They are retained through
+ * backoff so the screen keeps naming the endpoint it is retrying. The API
+ * key is never part of the status.
  */
 data class SyncStatus(
     val running: Boolean = false,
@@ -94,4 +100,20 @@ data class SyncStatus(
     val gapsRecorded: Long = 0,
     val gapCount: Int = 0,
     val decodeErrors: Long = 0,
-)
+    val transportKind: SyncTransportKind? = null,
+    val endpointHost: String? = null,
+    val endpointPort: Int? = null,
+) {
+    /** `Local scooter · 192.168.29.93:50052` / `Relay · 95.135.166.158:50051`, or null before any attempt. */
+    val transportLabel: String?
+        get() {
+            val kind = transportKind ?: return null
+            val host = endpointHost?.takeIf { it.isNotBlank() }
+            val port = endpointPort
+            return when {
+                host != null && port != null -> "${kind.label} · $host:$port"
+                host != null -> "${kind.label} · $host"
+                else -> kind.label
+            }
+        }
+}

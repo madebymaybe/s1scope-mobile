@@ -66,6 +66,10 @@ class SettingsStore(context: Context) {
         tls = prefs.getBoolean(KEY_RELAY_TLS, false),
         enabled = prefs.getBoolean(KEY_RELAY_ENABLED, false),
         phoneIdHex = ensurePhoneId(),
+        // Prefer-local defaults to true, including for installs that predate
+        // the setting: the scooter's local sync server is the fast path and
+        // the relay remains the fallback.
+        preferLocalSync = prefs.getBoolean(KEY_PREFER_LOCAL_SYNC, true),
     )
 
     fun saveRelay(config: RelaySyncConfig) {
@@ -75,6 +79,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_RELAY_TLS, config.tls)
             .putBoolean(KEY_RELAY_ENABLED, config.enabled)
             .putString(KEY_PHONE_ID, config.phoneIdHex)
+            .putBoolean(KEY_PREFER_LOCAL_SYNC, config.preferLocalSync)
             .apply()
     }
 
@@ -95,6 +100,7 @@ class SettingsStore(context: Context) {
         const val KEY_RELAY_PORT = "relay_port"
         const val KEY_RELAY_TLS = "relay_tls"
         const val KEY_RELAY_ENABLED = "relay_enabled"
+        const val KEY_PREFER_LOCAL_SYNC = "prefer_local_sync"
         const val KEY_PHONE_ID = "phone_id"
         const val KEY_RECORDING_ENABLED = "recording_enabled"
         const val KEY_PACK_CAPACITY_WH = "pack_capacity_wh"

@@ -141,6 +141,60 @@ class RelaySyncClientTest {
     }
 
     @Test(timeout = 15_000)
+    fun `switching transports resumes from the same watermark without re-storing duplicates`() {
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val store = InMemorySyncStore(events)
+        val local = SyncEndpoint(
+            kind = SyncTransportKind.LOCAL_SCOOTER,
+            host = "192.168.29.93",
+            port = SyncEndpoint.LOCAL_SYNC_PORT,
+            tls = false,
+            apiKey = "secret-key",
+        )
+        val relay = SyncEndpoint(
+            kind = SyncTransportKind.RELAY,
+            host = "95.135.166.158",
+            port = 50051,
+            tls = false,
+        )
+
+        // First session over the local scooter endpoint: seq 1-2 stored, acked 2.
+        relayTest(
+            FakePhoneRelay(listOf(batchDelivery(1, 2)), closeAfterAcks = 1, events = events),
+            store,
+        ) { fake, _, client, channel ->
+            GrpcRelayTransport(channel).connect().use { client.runSession(it, local) }
+
+            assertEquals(listOf(2L), fake.acks.map { it.throughSequence })
+            assertEquals(
+                "Local scooter · 192.168.29.93:50052",
+                client.status.value.transportLabel,
+            )
+        }
+
+        // Second session over the relay: it redelivers seq 2 (already stored)
+        // and delivers seq 3. The shared store dedupes seq 2; the relay is
+        // acked the stored watermark 2 for the duplicate (so it can drop the
+        // redelivery) and then the new contiguous watermark 3. Nothing is
+        // re-stored and no ack ever passes the durable watermark.
+        relayTest(
+            FakePhoneRelay(listOf(batchDelivery(2), batchDelivery(3)), closeAfterAcks = 2, events = events),
+            store,
+        ) { fake, _, client, channel ->
+            GrpcRelayTransport(channel).connect().use { client.runSession(it, relay) }
+
+            assertEquals(3, store.storedCount())
+            assertEquals(3L, store.watermark(scooter.bytes))
+            assertEquals(listOf(2L, 3L), fake.acks.map { it.throughSequence })
+            assertEquals(1, client.status.value.duplicates)
+            assertEquals(
+                "Relay · 95.135.166.158:50051",
+                client.status.value.transportLabel,
+            )
+        }
+    }
+
+    @Test(timeout = 15_000)
     fun `undecodable batch is not acknowledged`() {
         val broken = PhoneDelivery.newBuilder()
             .setBatch(

@@ -29,6 +29,7 @@ import com.s1scope.mobile.data.discovery.ScooterDiscovery
 import com.s1scope.mobile.data.sync.AndroidNetworkMonitor
 import com.s1scope.mobile.data.sync.RelaySyncClient
 import com.s1scope.mobile.data.sync.RelaySyncConfig
+import com.s1scope.mobile.data.sync.SyncEndpointInputs
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncRepository
 import com.s1scope.mobile.data.sync.SyncStatus
@@ -45,6 +46,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -62,22 +66,51 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val controller = RideSessionController.get(application)
     private val rides = controller.repository
 
+    // LAN discovery of the scooter's `_ola-telemetry._tcp` advert. Declared
+    // before the sync client because the client's endpoint inputs read it.
+    private val discovery: ScooterDiscovery = AndroidScooterDiscovery(application)
+    val discoveryState: StateFlow<DiscoveryState> get() = discovery.state
+
     // Relay sync. Disabled by default; the endpoint and phone id are persisted.
     @Volatile
     private var relayConfig: RelaySyncConfig = RelaySyncConfig()
     private val syncRepository = SyncRepository(controller.database)
     // A default-network change (Wi-Fi <-> mobile data) makes the client close the
     // current stream before reconnecting instead of leaving a stale one open.
+    // Endpoint inputs are rebuilt per attempt: the relay settings are the
+    // remote fallback, while the saved LAN host/API key (read fresh from the
+    // store, so a re-pair takes effect without a restart) and the latest
+    // mDNS result describe the preferred local scooter endpoint.
     private val relayClient = RelaySyncClient(
         syncRepository,
         config = { relayConfig },
+        endpointInputs = {
+            val lan = settingsStore.load()
+            val discoverySnapshot = discovery.state.value
+            SyncEndpointInputs(
+                relay = relayConfig,
+                // Only a live search is trusted for the discovered host: the
+                // retained results of a stopped search can be stale, and the
+                // saved LAN host (kept current by connect/pair) is safer.
+                discoveredLocalHost = if (discoverySnapshot.searching) {
+                    discoverySnapshot.scooters.firstOrNull()?.host
+                } else {
+                    null
+                },
+                savedLanHost = lan.host,
+                savedApiKey = lan.apiKey,
+            )
+        },
         networkMonitor = AndroidNetworkMonitor(application),
+        // drop(1): the StateFlow's initial snapshot is not a *change* and
+        // must not eat the sync loop's first backoff.
+        discoveryUpdates = discovery.state
+            .map { it.scooters }
+            .distinctUntilChanged()
+            .drop(1)
+            .map { Unit },
     )
     val syncStatus: StateFlow<SyncStatus> get() = relayClient.status
-
-    // LAN discovery of the scooter's `_ola-telemetry._tcp` advert.
-    private val discovery: ScooterDiscovery = AndroidScooterDiscovery(application)
-    val discoveryState: StateFlow<DiscoveryState> get() = discovery.state
 
     // Connection form.
     var hostInput by mutableStateOf("")
@@ -171,6 +204,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var relayPortInput by mutableStateOf(RelaySyncConfig.DEFAULT_PORT.toString())
     var relayTls by mutableStateOf(false)
     var relayEnabled by mutableStateOf(false)
+    var preferLocalSync by mutableStateOf(true)
     var relayPhoneId by mutableStateOf("")
         private set
     var relaySettingsError by mutableStateOf<String?>(null)
@@ -235,8 +269,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         relayPortInput = relay.port.toString()
         relayTls = relay.tls
         relayEnabled = relay.enabled
+        preferLocalSync = relay.preferLocalSync
         relayPhoneId = relay.phoneIdHex
-        if (relay.enabled) relayClient.start(viewModelScope)
+        // The client decides: it starts when either the relay fallback or a
+        // local scooter endpoint (saved LAN host + API key) is available, so
+        // local sync works even with the relay disabled.
+        relayClient.start(viewModelScope)
 
         // Mirror the service's state so the live screen, the notification and
         // history all describe the same ride.
@@ -502,6 +540,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         explicitlyDisconnected = false
         controller.startSession(host, port, key, state)
         RideRecordingService.ensure(getApplication())
+        // A fresh LAN host/API key may make the local sync endpoint usable
+        // (or reachable at a new address). The client ignores the call while
+        // already running and picks the new inputs up on its next attempt;
+        // when it was stopped for lack of a candidate it starts now.
+        relayClient.start(viewModelScope)
     }
 
     /** Re-arms the recording service when the live screen resumes. */
@@ -573,33 +616,45 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         loadHistory()
     }
 
-    /** Validates, persists and applies the relay form; restarts the client. */
+    /**
+     * Validates, persists and applies the relay form; restarts the client.
+     *
+     * The relay host/port are only required while the relay fallback is
+     * enabled: with it off, sync can still run against the local scooter
+     * endpoint from the saved LAN connection.
+     */
     fun saveRelaySettings() {
         val host = relayHostInput.trim()
         val port = relayPortInput.trim().toIntOrNull()
-        if (host.isEmpty()) {
+        if (relayEnabled && host.isEmpty()) {
             relaySettingsError = "Relay host is required."
             return
         }
-        if (port == null || port !in 1..65535) {
+        if (relayEnabled && (port == null || port !in 1..65535)) {
             relaySettingsError = "Port must be a number between 1 and 65535."
             return
         }
+        val validPort = port?.takeIf { it in 1..65535 } ?: RelaySyncConfig.DEFAULT_PORT
         relayHostInput = host
-        relayPortInput = port.toString()
+        relayPortInput = validPort.toString()
         relaySettingsError = null
         val config = RelaySyncConfig(
             host = host,
-            port = port,
+            port = validPort,
             tls = relayTls,
             enabled = relayEnabled,
             phoneIdHex = relayPhoneId,
+            preferLocalSync = preferLocalSync,
         )
         relayConfig = config
         settingsStore.saveRelay(config)
         relayClient.stop()
-        if (config.enabled && !relayClient.start(viewModelScope)) {
-            relaySettingsError = "Relay sync is not configured."
+        // Starts when either endpoint is usable; only an enabled-but-unusable
+        // relay is a form error (a disabled relay with no local endpoint is
+        // simply sync off).
+        if (!relayClient.start(viewModelScope) && relayEnabled) {
+            relaySettingsError =
+                "Sync is not configured: enter a relay host, or save a scooter LAN connection."
         }
     }
 

@@ -40,8 +40,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Minimal relay settings and sync status. Relay records arrive over the
- * outbound `PhoneRelay.Connect` stream; the phone never listens for the relay.
+ * Minimal relay settings and sync status. Records arrive over the outbound
+ * `PhoneRelay.Connect` stream from whichever endpoint selection picked: the
+ * scooter's local sync server when reachable (preferred), otherwise the relay
+ * configured here. The phone never listens for either endpoint.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,7 +79,7 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            SectionCard("Relay endpoint") {
+            SectionCard("Sync endpoints") {
                 OutlinedTextField(
                     value = viewModel.relayHostInput,
                     onValueChange = { viewModel.relayHostInput = it },
@@ -101,9 +103,27 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     onCheckedChange = { viewModel.relayTls = it },
                 )
                 ToggleRow(
-                    label = "Enable relay sync",
+                    label = "Prefer local scooter sync",
+                    checked = viewModel.preferLocalSync,
+                    onCheckedChange = { viewModel.preferLocalSync = it },
+                )
+                Text(
+                    "When the scooter is reachable on this network, sync goes directly to it " +
+                        "(port 50052, using your saved scooter API key) and falls back to the " +
+                        "relay below when it is not. Local sync must be enabled on the scooter.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ToggleRow(
+                    label = "Enable relay sync (fallback)",
                     checked = viewModel.relayEnabled,
                     onCheckedChange = { viewModel.relayEnabled = it },
+                )
+                Text(
+                    "The relay is the remote fallback. Sync still runs locally when this is off, " +
+                        "as long as a scooter connection is saved.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
                     "Phone ID",
@@ -122,7 +142,13 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     onClick = viewModel::saveRelaySettings,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (viewModel.relayEnabled) "Save & connect" else "Save")
+                    Text(
+                        if (viewModel.relayEnabled || viewModel.preferLocalSync) {
+                            "Save & connect"
+                        } else {
+                            "Save"
+                        }
+                    )
                 }
             }
 
@@ -167,7 +193,9 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
 
             Text(
                 "A relay gap is advisory: it never advances the stored watermark and never " +
-                    "asserts loss. Acks are sent only after records are stored durably.",
+                    "asserts loss. Acks are sent only after records are stored durably. " +
+                    "Switching between the local scooter and the relay resumes from the same " +
+                    "stored watermark, so records are never re-stored or lost.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

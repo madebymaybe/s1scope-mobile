@@ -30,11 +30,14 @@ fun syncBanner(status: SyncStatus, nowMillis: Long): String? {
         return status.lastError ?: "Relay sync stopped on an error."
     }
     if (!status.running) return null
-    if (status.connected) return "Connected to the relay."
+    if (status.connected) {
+        return status.transportLabel?.let { "Connected via $it." } ?: "Connected to the relay."
+    }
 
     val state = when (status.reconnectReason) {
         ReconnectReason.NETWORK_CHANGE -> "Reconnecting after network change…"
-        ReconnectReason.STREAM_ENDED -> "Relay stream closed; reconnecting…"
+        ReconnectReason.DISCOVERY_CHANGED -> "Scooter discovery changed; reconnecting…"
+        ReconnectReason.STREAM_ENDED -> "Sync stream closed; reconnecting…"
         ReconnectReason.SUPERSEDED -> "A newer stream replaced this one; reconnecting…"
         ReconnectReason.TRANSIENT_ERROR -> "Connection lost; reconnecting…"
         null -> if (status.phase == SyncPhase.BACKOFF) "Reconnecting…" else "Starting…"
@@ -65,6 +68,7 @@ fun syncStatusItems(status: SyncStatus, nowMillis: Long): List<SyncStatusItem> =
         )
     )
     add(SyncStatusItem("Phase", status.phase.name.lowercase().replace('_', ' ')))
+    status.transportLabel?.let { add(SyncStatusItem("Transport", it)) }
     add(SyncStatusItem("Last sequence", status.lastThroughSequence.toString()))
     add(SyncStatusItem("Gap count", status.gapCount.toString()))
     add(SyncStatusItem("Records stored", status.recordsStored.toString()))

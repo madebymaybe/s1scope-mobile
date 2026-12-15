@@ -3,6 +3,7 @@ package com.s1scope.mobile.ui
 import com.s1scope.mobile.data.sync.ReconnectReason
 import com.s1scope.mobile.data.sync.SyncPhase
 import com.s1scope.mobile.data.sync.SyncStatus
+import com.s1scope.mobile.data.sync.SyncTransportKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -73,5 +74,48 @@ class SyncStatusPresentationTest {
         assertEquals("Connected to the relay.", syncBanner(status, nowMillis = 0))
         assertEquals("Connected", syncStatusItems(status, nowMillis = 0).first().value)
         assertTrue(syncStatusItems(status, nowMillis = 0).none { it.label == "Next retry" })
+    }
+
+    @Test
+    fun `local scooter transport is named in the banner and the rows`() {
+        val status = SyncStatus(
+            running = true,
+            connected = true,
+            phase = SyncPhase.SYNCING,
+            transportKind = SyncTransportKind.LOCAL_SCOOTER,
+            endpointHost = "192.168.29.93",
+            endpointPort = 50052,
+        )
+
+        assertEquals(
+            "Connected via Local scooter · 192.168.29.93:50052.",
+            syncBanner(status, nowMillis = 0),
+        )
+        assertEquals(
+            "Local scooter · 192.168.29.93:50052",
+            syncStatusItems(status, nowMillis = 0).first { it.label == "Transport" }.value,
+        )
+    }
+
+    @Test
+    fun `relay transport is named while reconnecting`() {
+        val status = SyncStatus(
+            running = true,
+            phase = SyncPhase.BACKOFF,
+            reconnectReason = ReconnectReason.NETWORK_CHANGE,
+            retryAtMillis = 1_000,
+            transportKind = SyncTransportKind.RELAY,
+            endpointHost = "95.135.166.158",
+            endpointPort = 50051,
+        )
+
+        assertEquals(
+            "Reconnecting after network change… Retrying in 1s…",
+            syncBanner(status, nowMillis = 0),
+        )
+        assertEquals(
+            "Relay · 95.135.166.158:50051",
+            syncStatusItems(status, nowMillis = 0).first { it.label == "Transport" }.value,
+        )
     }
 }

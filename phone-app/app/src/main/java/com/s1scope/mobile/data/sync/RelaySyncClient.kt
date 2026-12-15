@@ -24,9 +24,11 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -35,40 +37,61 @@ import kotlinx.coroutines.withTimeout
 import kotlin.math.max
 
 /**
- * Phone half of the sync pipeline: node -> relay -> phone.
+ * Phone half of the sync pipeline: node -> scooter-local server or relay -> phone.
  *
  * Responsibilities:
- * - Dial the configured relay and keep the phone-initiated `PhoneRelay.Connect`
- *   stream open: `PhoneHello`, the authentication placeholder, then deliveries.
+ * - Pick a [SyncEndpoint] through [SyncEndpointPolicy] (see [endpointInputs]):
+ *   the scooter's local sync server first when a LAN host and API key are
+ *   saved and "prefer local sync" is on, otherwise the configured relay. A
+ *   local endpoint that is unreachable, has local sync disabled, or rejects
+ *   the key is demoted and the relay is tried instead; once a session
+ *   authenticates it sticks to that endpoint until it disconnects. Selection
+ *   is re-evaluated on network changes and discovery updates.
+ * - Keep the phone-initiated `PhoneRelay.Connect` stream open: `PhoneHello`,
+ *   the authentication placeholder, then deliveries.
  * - Decode each `EncryptedBatch` with the protocol's dev envelope, dedupe by
  *   (scooter_id, sequence) through the durable ledger, and acknowledge the
- *   contiguous stored watermark only after the store has committed.
+ *   contiguous stored watermark only after the store has committed. The store
+ *   is shared across transports, so switching endpoints resumes from the same
+ *   watermark and redeliveries are deduped instead of re-stored.
  * - Record advisory `DeliveryGap`s for display. A gap never advances the
  *   watermark and is never treated as terminal loss.
  * - Reconnect with jittered exponential backoff. A default-network change
  *   (Wi-Fi <-> mobile data) closes the current stream first, resets the
- *   backoff and reconnects immediately, so the relay never has to supersede a
- *   stale stream from this phone. Batches are processed one at a time and
- *   nothing payload-shaped is retained or logged.
+ *   backoff and reconnects immediately, so the endpoint never has to
+ *   supersede a stale stream from this phone. Batches are processed one at a
+ *   time and nothing payload-shaped (and never the API key) is logged.
  *
- * The relay is untrusted for the authenticity of the data it routes
- * (ADR-0004): this client only relies on it for transport, and acks are
+ * Both endpoints are untrusted for the authenticity of the data they route
+ * (ADR-0004): this client only relies on them for transport, and acks are
  * advisory until the end-to-end authenticator exists.
  */
 class RelaySyncClient(
     private val store: SyncStore,
     private val config: () -> RelaySyncConfig,
-    private val transportFactory: (RelaySyncConfig) -> RelayTransport = {
-        GrpcRelayTransport(it.host, it.port, it.tls)
+    private val endpointInputs: () -> SyncEndpointInputs = {
+        SyncEndpointInputs(relay = config())
+    },
+    private val transportFactory: (SyncEndpoint) -> RelayTransport = { endpoint ->
+        GrpcRelayTransport(endpoint)
     },
     private val backoff: Backoff = Backoff(),
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val clock: () -> Long = System::currentTimeMillis,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val networkMonitor: NetworkMonitor = NetworkMonitor.None,
+    /**
+     * Emits when LAN discovery results change. A discovery update clears
+     * endpoint demotions and wakes a backoff wait, but never interrupts an
+     * authenticated session (stickiness ends at disconnect).
+     */
+    private val discoveryUpdates: Flow<Unit> = emptyFlow(),
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
+
+    /** Sticky/fallback memory across attempts; fresh per client (per start/stop cycle). */
+    private val endpointSelector = SyncEndpointSelector()
 
     @Volatile
     private var job: Job? = null
@@ -86,10 +109,20 @@ class RelaySyncClient(
             AppLog.d(TAG, "start ignored: already running")
             return false
         }
-        val cfg = config()
-        if (!cfg.isConfigured()) {
-            AppLog.i(TAG, "start skipped: relay is not configured")
-            update { it.copy(running = false, connected = false, phase = SyncPhase.DISABLED) }
+        val inputs = endpointInputs()
+        val candidates = SyncEndpointPolicy.candidates(inputs)
+        if (candidates.isEmpty()) {
+            AppLog.i(TAG, "start skipped: no local scooter or relay endpoint is configured")
+            update {
+                it.copy(
+                    running = false,
+                    connected = false,
+                    phase = SyncPhase.DISABLED,
+                    transportKind = null,
+                    endpointHost = null,
+                    endpointPort = null,
+                )
+            }
             return false
         }
         val supervisor = SupervisorJob(scope.coroutineContext[Job])
@@ -98,8 +131,9 @@ class RelaySyncClient(
         )
         AppLog.i(
             TAG,
-            "start host=${cfg.host} port=${cfg.port} tls=${cfg.tls} " +
-                "phone=${cfg.phoneIdHex.take(8)}…",
+            "start transport=${candidates.first().displayLabel()} tls=${candidates.first().tls} " +
+                "candidates=${candidates.map { it.displayLabel() }} " +
+                "phone=${inputs.relay.phoneIdHex.take(8)}…",
         )
         job = childScope.launch(dispatcher) { runLoop() }
         return true
@@ -126,11 +160,15 @@ class RelaySyncClient(
                 nextRetryInMs = null,
                 retryAtMillis = null,
                 gapCount = existingGaps,
+                transportKind = null,
+                endpointHost = null,
+                endpointPort = null,
             )
         }
         // Conflated: a burst of callbacks (for example onLost + onAvailable for
         // one switch) collapses into a single "something changed".
         val networkChanges = Channel<Unit>(Channel.CONFLATED)
+        val discoveryChanges = Channel<Unit>(Channel.CONFLATED)
         val monitorJob = launch {
             try {
                 networkMonitor.changes().collect { networkChanges.trySend(Unit) }
@@ -140,18 +178,96 @@ class RelaySyncClient(
                 AppLog.w(TAG, "network monitor stopped: ${error.javaClass.simpleName}")
             }
         }
+        val discoveryJob = launch {
+            try {
+                discoveryUpdates.collect {
+                    // A discovery update re-evaluates preferences for the next
+                    // selection. An authenticated session is not interrupted:
+                    // selection only re-runs after it disconnects.
+                    endpointSelector.onReevaluation()
+                    discoveryChanges.trySend(Unit)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                AppLog.w(TAG, "discovery updates stopped: ${error.javaClass.simpleName}")
+            }
+        }
         var attempt = 0
         try {
             while (currentCoroutineContext().isActive) {
-                val cfg = config()
-                if (!cfg.isConfigured()) {
-                    AppLog.i(TAG, "loop stopping: relay is no longer configured")
-                    update { it.copy(phase = SyncPhase.DISABLED, connected = false) }
+                val inputs = endpointInputs()
+                if (SyncEndpointPolicy.candidates(inputs).isEmpty()) {
+                    AppLog.i(TAG, "loop stopping: no sync endpoint is configured any more")
+                    update {
+                        it.copy(
+                            phase = SyncPhase.DISABLED,
+                            connected = false,
+                            transportKind = null,
+                            endpointHost = null,
+                            endpointPort = null,
+                        )
+                    }
                     return
                 }
+                val endpoint = endpointSelector.select(inputs)
+                if (endpoint == null) {
+                    // Every candidate failed before authenticating this round
+                    // (for example the scooter is away and the relay is down).
+                    // Back off, then start a fresh round from the preferred
+                    // endpoint instead of spinning on demoted endpoints.
+                    val delayMs = retryDelayMillis(attempt)
+                    attempt += 1
+                    AppLog.d(TAG, "all endpoints unavailable this round; backoff ${delayMs}ms")
+                    update {
+                        it.copy(
+                            connected = false,
+                            phase = SyncPhase.BACKOFF,
+                            nextRetryInMs = delayMs,
+                            retryAtMillis = clock() + delayMs,
+                        )
+                    }
+                    when (awaitBackoffOrTrigger(delayMs, networkChanges, discoveryChanges)) {
+                        Wake.NETWORK -> {
+                            endpointSelector.onReevaluation()
+                            attempt = 0
+                            AppLog.i(TAG, "network changed during backoff; retrying now")
+                            update {
+                                it.copy(
+                                    phase = SyncPhase.CONNECTING,
+                                    lastError = null,
+                                    reconnectReason = ReconnectReason.NETWORK_CHANGE,
+                                    nextRetryInMs = null,
+                                    retryAtMillis = null,
+                                )
+                            }
+                        }
+
+                        Wake.DISCOVERY -> {
+                            attempt = 0
+                            AppLog.i(TAG, "discovery changed during backoff; retrying now")
+                            update {
+                                it.copy(
+                                    phase = SyncPhase.CONNECTING,
+                                    lastError = null,
+                                    reconnectReason = ReconnectReason.DISCOVERY_CHANGED,
+                                    nextRetryInMs = null,
+                                    retryAtMillis = null,
+                                )
+                            }
+                        }
+
+                        Wake.TIMER -> endpointSelector.resetUnavailable()
+                    }
+                    continue
+                }
+
+                updateTransport(endpoint)
                 var escalateBackoff = false
-                when (val outcome = runAttempt(cfg, networkChanges)) {
+                when (val outcome = runAttempt(endpoint, networkChanges)) {
                     AttemptOutcome.NetworkChanged -> {
+                        endpointSelector.onDisconnected(endpoint)
+                        endpointSelector.onReevaluation()
                         attempt = 0
                         AppLog.i(TAG, "reconnecting immediately after network change")
                         update {
@@ -170,9 +286,18 @@ class RelaySyncClient(
 
                     is AttemptOutcome.Ended -> {
                         val error = outcome.error
+                        val authenticated = outcome.authenticated
                         if (error == null) {
                             // A stream that ended cleanly still reconnects, but
-                            // does not escalate the backoff.
+                            // does not escalate the backoff. One that ended
+                            // before authenticating (local sync disabled, the
+                            // scooter went away) is demoted so the fallback
+                            // endpoint is tried next.
+                            if (authenticated) {
+                                endpointSelector.onDisconnected(endpoint)
+                            } else {
+                                endpointSelector.onPreAuthFailure(endpoint)
+                            }
                             AppLog.i(TAG, "session ended cleanly; reconnecting")
                             attempt = 0
                             update {
@@ -186,32 +311,60 @@ class RelaySyncClient(
                             AppLog.w(
                                 TAG,
                                 "session failed: ${classification.detail} " +
+                                    "transport=${endpoint.displayLabel()} " +
                                     "consecutive=${_status.value.consecutiveFailures + 1}",
                             )
+                            if (authenticated && classification.kind != SyncErrors.Kind.TERMINAL) {
+                                // Proven endpoint, transient drop: not demoted.
+                                endpointSelector.onDisconnected(endpoint)
+                            } else {
+                                // Pre-auth failure, or a terminal rejection by
+                                // this endpoint: demote it for fallback.
+                                endpointSelector.onPreAuthFailure(endpoint)
+                            }
                             if (classification.kind == SyncErrors.Kind.TERMINAL) {
-                                AppLog.w(TAG, "terminal relay error; stopping the loop")
+                                val fallback = endpointSelector.select(endpointInputs())
+                                if (fallback == null) {
+                                    AppLog.w(TAG, "terminal sync error; stopping the loop")
+                                    updateTransport(endpoint)
+                                    update {
+                                        it.copy(
+                                            connected = false,
+                                            phase = SyncPhase.ERROR,
+                                            lastError = terminalMessage(endpoint, classification),
+                                            reconnectReason = null,
+                                            consecutiveFailures = it.consecutiveFailures + 1,
+                                            nextRetryInMs = null,
+                                            retryAtMillis = null,
+                                        )
+                                    }
+                                    return
+                                }
+                                AppLog.w(
+                                    TAG,
+                                    "endpoint rejected this phone; falling back to " +
+                                        fallback.displayLabel(),
+                                )
                                 update {
                                     it.copy(
                                         connected = false,
-                                        phase = SyncPhase.ERROR,
-                                        lastError = classification.userMessage,
-                                        reconnectReason = null,
+                                        lastError = null,
+                                        reconnectReason = ReconnectReason.TRANSIENT_ERROR,
                                         consecutiveFailures = it.consecutiveFailures + 1,
-                                        nextRetryInMs = null,
-                                        retryAtMillis = null,
                                     )
                                 }
-                                return
+                                escalateBackoff = true
+                            } else {
+                                update {
+                                    it.copy(
+                                        connected = false,
+                                        lastError = null,
+                                        reconnectReason = reconnectReasonFor(classification),
+                                        consecutiveFailures = it.consecutiveFailures + 1,
+                                    )
+                                }
+                                escalateBackoff = true
                             }
-                            update {
-                                it.copy(
-                                    connected = false,
-                                    lastError = null,
-                                    reconnectReason = reconnectReasonFor(classification),
-                                    consecutiveFailures = it.consecutiveFailures + 1,
-                                )
-                            }
-                            escalateBackoff = true
                         }
                     }
                 }
@@ -227,23 +380,44 @@ class RelaySyncClient(
                         retryAtMillis = clock() + delayMs,
                     )
                 }
-                if (awaitBackoffOrNetworkChange(delayMs, networkChanges)) {
-                    attempt = 0
-                    AppLog.i(TAG, "network changed during backoff; retrying now")
-                    update {
-                        it.copy(
-                            phase = SyncPhase.CONNECTING,
-                            lastError = null,
-                            reconnectReason = ReconnectReason.NETWORK_CHANGE,
-                            nextRetryInMs = null,
-                            retryAtMillis = null,
-                        )
+                when (awaitBackoffOrTrigger(delayMs, networkChanges, discoveryChanges)) {
+                    Wake.NETWORK -> {
+                        endpointSelector.onReevaluation()
+                        attempt = 0
+                        AppLog.i(TAG, "network changed during backoff; retrying now")
+                        update {
+                            it.copy(
+                                phase = SyncPhase.CONNECTING,
+                                lastError = null,
+                                reconnectReason = ReconnectReason.NETWORK_CHANGE,
+                                nextRetryInMs = null,
+                                retryAtMillis = null,
+                            )
+                        }
                     }
+
+                    Wake.DISCOVERY -> {
+                        attempt = 0
+                        AppLog.i(TAG, "discovery changed during backoff; retrying now")
+                        update {
+                            it.copy(
+                                phase = SyncPhase.CONNECTING,
+                                lastError = null,
+                                reconnectReason = ReconnectReason.DISCOVERY_CHANGED,
+                                nextRetryInMs = null,
+                                retryAtMillis = null,
+                            )
+                        }
+                    }
+
+                    Wake.TIMER -> Unit
                 }
             }
         } finally {
             monitorJob.cancel()
+            discoveryJob.cancel()
             networkChanges.close()
+            discoveryChanges.close()
             AppLog.i(TAG, "loop stopped")
             update {
                 it.copy(
@@ -260,23 +434,28 @@ class RelaySyncClient(
     }
 
     /**
-     * One connection attempt, raced against a default-network change.
+     * One connection attempt to [endpoint], raced against a default-network
+     * change. Discovery updates deliberately do not race the session: an
+     * authenticated endpoint stays sticky until it disconnects.
      *
-     * On a change the stream is cancelled and [AttemptOutcome.NetworkChanged]
-     * is returned only after `join()` has completed, which means the `use`
-     * blocks have already closed the connection and the transport. The next
-     * stream therefore never overlaps this one, so the relay has no stale
-     * stream to supersede.
+     * On a network change the stream is cancelled and
+     * [AttemptOutcome.NetworkChanged] is returned only after `join()` has
+     * completed, which means the `use` blocks have already closed the
+     * connection and the transport. The next stream therefore never overlaps
+     * this one, so the endpoint has no stale stream to supersede.
      */
     private suspend fun runAttempt(
-        cfg: RelaySyncConfig,
+        endpoint: SyncEndpoint,
         networkChanges: ReceiveChannel<Unit>,
     ): AttemptOutcome = coroutineScope {
+        val authenticatedLatch = CompletableDeferred<Unit>()
         val session = async {
             try {
                 Result.success(
-                    transportFactory(cfg).use { transport ->
-                        transport.connect().use { connection -> runSession(connection) }
+                    transportFactory(endpoint).use { transport ->
+                        transport.connect().use { connection ->
+                            runSession(connection, endpoint) { authenticatedLatch.complete(Unit) }
+                        }
                     }
                 )
             } catch (cancelled: CancellationException) {
@@ -294,7 +473,10 @@ class RelaySyncClient(
             networkChanges.onReceive { true }
         }
         if (!networkChanged) {
-            return@coroutineScope AttemptOutcome.Ended(ended?.exceptionOrNull())
+            return@coroutineScope AttemptOutcome.Ended(
+                ended?.exceptionOrNull(),
+                authenticatedLatch.isCompleted,
+            )
         }
         AppLog.i(TAG, "network changed; closing the stream before reconnecting")
         session.cancel()
@@ -302,20 +484,24 @@ class RelaySyncClient(
         AttemptOutcome.NetworkChanged
     }
 
+    /** What woke a backoff wait. */
+    private enum class Wake { TIMER, NETWORK, DISCOVERY }
+
     /**
-     * Waits for the backoff delay or a network change, whichever comes first.
-     *
-     * @return true when a network change woke the wait.
+     * Waits for the backoff delay or a re-evaluation trigger (network change
+     * or discovery update), whichever comes first.
      */
-    private suspend fun awaitBackoffOrNetworkChange(
+    private suspend fun awaitBackoffOrTrigger(
         delayMs: Long,
         networkChanges: ReceiveChannel<Unit>,
-    ): Boolean = coroutineScope {
+        discoveryChanges: ReceiveChannel<Unit>,
+    ): Wake = coroutineScope {
         val timer = launch { sleeper(delayMs) }
         try {
             select {
-                timer.onJoin { false }
-                networkChanges.onReceive { true }
+                timer.onJoin { Wake.TIMER }
+                networkChanges.onReceive { Wake.NETWORK }
+                discoveryChanges.onReceive { Wake.DISCOVERY }
             }
         } finally {
             timer.cancel()
@@ -325,15 +511,26 @@ class RelaySyncClient(
     // --- one stream -------------------------------------------------------
 
     /**
-     * Runs one relay stream to completion (or failure). Kept internal so tests
-     * can drive it against a fake in-process relay without the reconnect loop.
+     * Runs one sync stream to completion (or failure). Kept internal so tests
+     * can drive it against a fake in-process endpoint without the reconnect
+     * loop. [endpoint], when given, is published to the status and marked
+     * sticky in the selector once the session authenticates; the shared
+     * [store] watermark is used regardless of transport.
      */
-    internal suspend fun runSession(connection: RelayConnection) = coroutineScope {
+    internal suspend fun runSession(
+        connection: RelayConnection,
+        endpoint: SyncEndpoint? = null,
+        onAuthenticated: () -> Unit = {},
+    ) = coroutineScope {
         val cfg = config()
         val phoneId = cfg.phoneIdBytes()
             ?: throw IllegalStateException("phone id is not a 16-byte hex id")
+        if (endpoint != null) updateTransport(endpoint)
         val challenge = CompletableDeferred<Unit>()
         // Highest watermark already acknowledged on this stream, per scooter.
+        // Fresh per stream/transport: the durable store watermark decides
+        // what is acked, so a redelivery after a transport switch is acked
+        // (idempotently) only after it is stored/deduped again.
         val acked = HashMap<String, Long>()
 
         update { it.copy(phase = SyncPhase.AUTHENTICATING, connected = false) }
@@ -343,6 +540,8 @@ class RelaySyncClient(
             withTimeout(AUTH_TIMEOUT_MS) { challenge.await() }
             connection.send(authenticationFrame())
             AppLog.i(TAG, "authenticated; syncing")
+            if (endpoint != null) endpointSelector.onAuthenticated(endpoint)
+            onAuthenticated()
             update { it.copy(phase = SyncPhase.SYNCING, connected = true) }
         }
 
@@ -374,7 +573,7 @@ class RelaySyncClient(
         val records = try {
             EnvelopeDecoder.decode(batch)
         } catch (error: Exception) {
-            // Never acknowledge something we could not store. The relay keeps
+            // Never acknowledge something we could not store. The endpoint keeps
             // the ciphertext and may redeliver it.
             AppLog.w(TAG, "batch decode failed: ${LogMasking.detail(error.message)}")
             update { it.copy(decodeErrors = it.decodeErrors + 1) }
@@ -454,7 +653,7 @@ class RelaySyncClient(
                 .setProtocolVersion(PROTOCOL_VERSION)
                 .setPhoneId(ByteString.copyFrom(phoneId))
                 // TODO(security): identity_public_key is part of the pending
-                // end-to-end security review. The dev relay routes on the id.
+                // end-to-end security review. The dev endpoints route on the id.
                 .setIdentityPublicKey(ByteString.EMPTY)
                 .build()
         )
@@ -476,7 +675,7 @@ class RelaySyncClient(
                 .setScooterId(ByteString.copyFrom(watermark.scooterId))
                 .setThroughSequence(watermark.throughSequence)
                 // TODO(security): ack_authenticator is pending the end-to-end
-                // security review. The relay forwards it opaquely and must not
+                // security review. The endpoint forwards it opaquely and must not
                 // be trusted for ack authenticity.
                 .build()
         )
@@ -495,6 +694,37 @@ class RelaySyncClient(
             else -> ReconnectReason.TRANSIENT_ERROR
         }
 
+    /** Endpoint-aware terminal message; never includes technical detail or secrets. */
+    private fun terminalMessage(
+        endpoint: SyncEndpoint,
+        classification: SyncErrors.Classification,
+    ): String {
+        if (endpoint.kind == SyncTransportKind.LOCAL_SCOOTER) {
+            return when (classification.reason) {
+                SyncErrors.Reason.REJECTED ->
+                    "The local scooter rejected this phone. Check the saved scooter API key, " +
+                        "and make sure local sync is enabled on the scooter."
+
+                SyncErrors.Reason.CONFIGURATION ->
+                    "The local scooter sync server does not accept this configuration. " +
+                        "Make sure local sync is enabled on the scooter."
+
+                else -> classification.userMessage ?: "Local scooter sync stopped on an error."
+            }
+        }
+        return classification.userMessage ?: "Sync stopped on an error."
+    }
+
+    private fun updateTransport(endpoint: SyncEndpoint) {
+        update {
+            it.copy(
+                transportKind = endpoint.kind,
+                endpointHost = endpoint.host,
+                endpointPort = endpoint.port,
+            )
+        }
+    }
+
     private fun update(transform: (SyncStatus) -> SyncStatus) {
         _status.update(transform)
     }
@@ -502,22 +732,22 @@ class RelaySyncClient(
     /** How one connection attempt ended. */
     private sealed class AttemptOutcome {
         /** The stream ended on its own; [error] is null for a clean end of stream. */
-        data class Ended(val error: Throwable?) : AttemptOutcome()
+        data class Ended(val error: Throwable?, val authenticated: Boolean) : AttemptOutcome()
 
         /** A default-network change cancelled the stream; reconnect immediately. */
         object NetworkChanged : AttemptOutcome()
     }
 
     companion object {
-        /** Matches the relay's supported contract version (ProtocolVersions). */
+        /** Matches the endpoints' supported contract version (ProtocolVersions). */
         const val PROTOCOL_VERSION: Int = 1
 
         private const val TAG = "RelaySync"
 
         /**
          * DEV placeholder. No authentication construction exists yet
-         * (CONTRACT_SPEC §3.5, pending security review); the development relay
-         * only requires a non-empty field.
+         * (CONTRACT_SPEC §3.5, pending security review); the development
+         * endpoints only require a non-empty field.
          */
         private val DEV_CHALLENGE_RESPONSE = "dev-auth-placeholder".toByteArray()
 
