@@ -70,4 +70,15 @@ data class ScooterState(
     val socFrameCounts: Map<String, Long> = emptyMap(),
     val socLastValues: Map<String, Double> = emptyMap(),
     val updatedAt: String? = null,
+    // Live location as reported by the scooter; null means no fix/value
+    // reported yet. Coordinates are shown exactly as reported (no platform
+    // offset correction in this slice).
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val locationAccuracyM: Double? = null,
+    val locationAltitudeM: Double? = null,
+    val locationSpeedKmh: Double? = null,
+    val locationBearingDeg: Double? = null,
+    val locationFixAgeS: Double? = null,
+    val locationProvider: String? = null,
 )

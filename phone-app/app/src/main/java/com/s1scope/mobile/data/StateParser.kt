@@ -95,6 +95,19 @@ object StateParser {
             socFrameCounts = obj.longMap("soc_frame_counts"),
             socLastValues = obj.doubleMap("soc_last_values"),
             updatedAt = obj.stringOrNull("updated_at"),
+            // Out-of-range/non-finite coordinates are dropped (treated as
+            // "no fix"); the remaining fields use the usual safe helpers,
+            // so null/missing/malformed values stay null instead of throwing.
+            latitude = obj.doubleOrNull("latitude")
+                ?.takeIf { it.isFinite() && it in -90.0..90.0 },
+            longitude = obj.doubleOrNull("longitude")
+                ?.takeIf { it.isFinite() && it in -180.0..180.0 },
+            locationAccuracyM = obj.doubleOrNull("location_accuracy_m"),
+            locationAltitudeM = obj.doubleOrNull("location_altitude_m"),
+            locationSpeedKmh = obj.doubleOrNull("location_speed_kmh"),
+            locationBearingDeg = obj.doubleOrNull("location_bearing_deg"),
+            locationFixAgeS = obj.doubleOrNull("location_fix_age_s"),
+            locationProvider = obj.stringOrNull("location_provider"),
         )
         val keys = obj.keys().asSequence().toList()
         return StateParseResult(
@@ -214,5 +227,8 @@ object StateParser {
         "front_brake_pressed", "rear_brake_pressed", "vehicle_state", "faults",
         "frames_per_second", "can_packets_total", "decoded_frames_total",
         "can_frame_counts_60s", "soc_frame_counts", "soc_last_values", "updated_at",
+        "latitude", "longitude", "location_accuracy_m", "location_altitude_m",
+        "location_speed_kmh", "location_bearing_deg", "location_fix_age_s",
+        "location_provider",
     )
 }

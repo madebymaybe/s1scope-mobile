@@ -1,5 +1,6 @@
 package com.s1scope.mobile.ui
 
+import com.s1scope.mobile.data.AutoConnectDecision
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -38,6 +39,75 @@ class AppNavigationTest {
     @Test
     fun `relay settings return to the connection screen`() {
         assertEquals(AppScreen.CONNECT, backTarget(AppScreen.RELAY, isConnected = false))
+    }
+
+    @Test
+    fun `already connected lands on telemetry immediately`() {
+        assertEquals(
+            AppScreen.TELEMETRY,
+            initialScreen(AutoConnectDecision.ALREADY_CONNECTED),
+        )
+    }
+
+    @Test
+    fun `a prior enabled session lands on telemetry for the auto-reconnect`() {
+        assertEquals(
+            AppScreen.TELEMETRY,
+            initialScreen(AutoConnectDecision.ATTEMPT_RECONNECT),
+        )
+    }
+
+    @Test
+    fun `no prior session starts on the connection form`() {
+        assertEquals(
+            AppScreen.CONNECT,
+            initialScreen(AutoConnectDecision.SHOW_CONNECTION_FORM),
+        )
+    }
+
+    @Test
+    fun `becoming connected promotes only the connection form`() {
+        assertEquals(
+            AppScreen.TELEMETRY,
+            screenAfterConnectionChange(AppScreen.CONNECT, isConnected = true, isAutoConnecting = false),
+        )
+        assertEquals(
+            AppScreen.HISTORY,
+            screenAfterConnectionChange(AppScreen.HISTORY, isConnected = true, isAutoConnecting = false),
+        )
+        assertEquals(
+            AppScreen.TELEMETRY,
+            screenAfterConnectionChange(AppScreen.TELEMETRY, isConnected = true, isAutoConnecting = false),
+        )
+    }
+
+    @Test
+    fun `an in-flight auto-reconnect holds the telemetry landing`() {
+        assertEquals(
+            AppScreen.TELEMETRY,
+            screenAfterConnectionChange(AppScreen.TELEMETRY, isConnected = false, isAutoConnecting = true),
+        )
+    }
+
+    @Test
+    fun `a finished attempt without a connection returns to the form`() {
+        // Covers both auto-connect failure and an explicit disconnect.
+        assertEquals(
+            AppScreen.CONNECT,
+            screenAfterConnectionChange(AppScreen.TELEMETRY, isConnected = false, isAutoConnecting = false),
+        )
+    }
+
+    @Test
+    fun `losing the connection leaves other screens alone`() {
+        assertEquals(
+            AppScreen.CONNECT,
+            screenAfterConnectionChange(AppScreen.CONNECT, isConnected = false, isAutoConnecting = false),
+        )
+        assertEquals(
+            AppScreen.HISTORY,
+            screenAfterConnectionChange(AppScreen.HISTORY, isConnected = false, isAutoConnecting = false),
+        )
     }
 
     @Test

@@ -1,5 +1,9 @@
 package com.s1scope.mobile.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -10,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -21,12 +26,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.data.ScooterLocationUri
 import com.s1scope.mobile.data.ScooterState
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,6 +79,7 @@ fun TelemetryScreen(
                 }
             } else {
                 item { OverviewCard(state) }
+                item { LocationCard(state) }
                 item { SectionCard("Battery") { SignalList(batteryItems(state)) } }
                 item { SectionCard("Charging") { SignalList(chargingItems(state)) } }
                 item { SectionCard("Temperatures") { SignalList(temperatureItems(state)) } }
@@ -85,6 +94,7 @@ fun TelemetryScreen(
 private fun ConnectionCard(viewModel: AppViewModel) {
     val state = viewModel.scooterState
     val (label, color) = when {
+        viewModel.isAutoConnecting -> "Connecting…" to MaterialTheme.colorScheme.tertiary
         viewModel.lastPollFailed -> "Reconnecting…" to MaterialTheme.colorScheme.error
         state?.telemetryStatus == "active" -> "Connected · streaming" to Color(0xFF1B8A5A)
         state?.telemetryStatus == "vehicle_asleep" ->
@@ -181,6 +191,92 @@ private fun RideCard(viewModel: AppViewModel) {
                 )
             }
         }
+    }
+}
+
+/**
+ * Scooter-reported live location. Coordinates are shown exactly as reported
+ * (no platform offset correction). With a fix, tapping the card or its
+ * button opens an external maps app via a `geo:` intent, falling back to
+ * OpenStreetMap in the browser when no app handles `geo:`.
+ */
+@Composable
+private fun LocationCard(state: ScooterState) {
+    val context = LocalContext.current
+    val hasFix = ScooterLocationUri.hasFix(state.latitude, state.longitude)
+
+    fun openInMaps() {
+        val geoUri = ScooterLocationUri.geoUri(state.latitude, state.longitude) ?: return
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(geoUri)))
+        } catch (_: ActivityNotFoundException) {
+            val osmUri = ScooterLocationUri.openStreetMapUri(state.latitude, state.longitude)
+                ?: return
+            try {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(osmUri)))
+            } catch (_: ActivityNotFoundException) {
+                // No maps app and no browser: stay put rather than crash.
+            }
+        }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (hasFix) Modifier.clickable { openInMaps() } else Modifier),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "Location",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (!hasFix) {
+                Text(
+                    "No location fix reported yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                SignalList(locationItems(state))
+                Button(
+                    onClick = { openInMaps() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open in maps")
+                }
+            }
+        }
+    }
+}
+
+private fun locationItems(state: ScooterState): List<Pair<String, String>> = buildList {
+    state.latitude?.let { add("Latitude" to ScooterLocationUri.formatCoordinate(it)) }
+    state.longitude?.let { add("Longitude" to ScooterLocationUri.formatCoordinate(it)) }
+    add(
+        "Accuracy" to (state.locationAccuracyM
+            ?.let { "%.1f m".format(Locale.US, it) }
+            ?: "–"),
+    )
+    add(
+        "Altitude" to (state.locationAltitudeM
+            ?.let { "%.1f m".format(Locale.US, it) }
+            ?: "–"),
+    )
+    add("Provider" to (state.locationProvider ?: "–"))
+    add(
+        "Fix age" to (state.locationFixAgeS
+            ?.let { "%.1f s".format(Locale.US, it) }
+            ?: "–"),
+    )
+    state.locationSpeedKmh?.let {
+        add("Speed" to "%.1f km/h".format(Locale.US, it))
+    }
+    state.locationBearingDeg?.let {
+        add("Bearing" to "%.0f°".format(Locale.US, it))
     }
 }
 

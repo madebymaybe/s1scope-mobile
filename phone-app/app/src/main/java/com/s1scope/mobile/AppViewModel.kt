@@ -8,6 +8,9 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.s1scope.mobile.data.ApiResult
+import com.s1scope.mobile.data.AutoConnectDecision
+import com.s1scope.mobile.data.AutoConnectInputs
+import com.s1scope.mobile.data.AutoConnectRules
 import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
 import com.s1scope.mobile.data.PackCapacityResult
@@ -88,6 +91,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var isConnected by mutableStateOf(false)
         private set
+
+    /**
+     * Landing decision taken once at startup from the saved connection, the
+     * persisted recording-enabled flag and the controller's live state. The
+     * UI maps it to its first screen (see `initialScreen`).
+     */
+    var startupDecision: AutoConnectDecision = AutoConnectDecision.SHOW_CONNECTION_FORM
+        private set
+
+    /**
+     * True while the single startup auto-reconnect attempt is in flight.
+     * Cleared on failure (the form then shows the error) or when the
+     * controller reports connected, never merely when the HTTP call returns.
+     */
+    var isAutoConnecting by mutableStateOf(false)
+        private set
+
+    // One auto-connect attempt per ViewModel/process lifetime: a failure or
+    // an explicit disconnect must never turn into a retry loop.
+    private var autoConnectAttempted = false
+    private var autoConnectJob: Job? = null
+    private var explicitlyDisconnected = false
     var connectionError by mutableStateOf<String?>(null)
     var healthMessage by mutableStateOf<String?>(null)
         private set
@@ -181,6 +206,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         portInput = saved.port.toString()
         apiKeyInput = saved.apiKey
 
+        // Landing decision for a configured user: reconnect automatically
+        // when a previous session was left enabled. An explicit disconnect
+        // persists as recordingEnabled == false (see RideSessionController),
+        // so it is honoured here on the next cold start too.
+        val alreadyConnected = controller.state.value.connected
+        // Synchronous mirror so the first composition already sees a live
+        // session as connected (the collector below would otherwise flip
+        // false -> true a beat later and bounce the telemetry landing).
+        isConnected = alreadyConnected
+        startupDecision = AutoConnectRules.decide(
+            AutoConnectInputs(
+                savedHost = saved.host,
+                savedPort = saved.port,
+                savedApiKey = saved.apiKey,
+                recordingEnabled = settingsStore.isRecordingEnabled(),
+                alreadyConnected = alreadyConnected,
+                explicitlyDisconnected = false,
+            ),
+        )
+
         packCapacityWh = settingsStore.packCapacityWh()
         packCapacityWhInput = packCapacityWh?.let(PackCapacityRules::format) ?: ""
 
@@ -198,6 +243,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             controller.state.collect { state ->
                 isConnected = state.connected
+                // Clear the startup attempt in the same beat as the connected
+                // flag flips, so the UI never sees "attempt finished but not
+                // connected" after a successful auto-reconnect.
+                if (state.connected) isAutoConnecting = false
                 scooterState = state.scooterState
                 lastPollAt = state.lastPollAt
                 lastPollFailed = state.lastPollFailed
@@ -219,6 +268,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             controller.ridesChanged.collect { loadHistory() }
         }
+
+        if (startupDecision == AutoConnectDecision.ATTEMPT_RECONNECT) {
+            attemptAutoConnectOnLaunch(saved)
+        }
+    }
+
+    /**
+     * The one startup reconnect attempt for a previously enabled session.
+     * Runs at most once per ViewModel lifetime: on failure `connectionError`
+     * is left set for the connection form and `isAutoConnecting` clears,
+     * which lands the UI back on the form — with no retry loop. On success
+     * the controller state collector above flips `isConnected` (and clears
+     * `isAutoConnecting`) and the UI lands on telemetry.
+     */
+    private fun attemptAutoConnectOnLaunch(saved: ConnectionSettings) {
+        if (autoConnectAttempted || explicitlyDisconnected) return
+        autoConnectAttempted = true
+        val host = ConnectionSettingsRules.normalizeHost(saved.host)
+        val port = saved.port.takeIf { it in 1..65535 } ?: return
+        val key = ConnectionSettingsRules.normalizeApiKey(saved.apiKey)
+        if (host.isEmpty() || key.isEmpty()) return
+        // Set synchronously (before any composition reads it) so the
+        // optimistic telemetry landing is held while the attempt runs.
+        isAutoConnecting = true
+        AppLog.i(
+            TAG_CONNECT,
+            "auto-connect attempt host=$host port=$port api_key=${LogMasking.maskApiKey(key)}",
+        )
+        autoConnectJob = connectWithKey(host, port, key, auto = true)
     }
 
     /** Starts the LAN search; the connection screen calls this while resumed. */
@@ -375,12 +453,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun connectWithKey(host: String, port: Int, key: String) {
-        viewModelScope.launch {
+    private fun connectWithKey(
+        host: String,
+        port: Int,
+        key: String,
+        auto: Boolean = false,
+    ): Job {
+        val job = viewModelScope.launch {
             isConnecting = true
+            if (auto) isAutoConnecting = true
             connectionError = null
+            var succeeded = false
             when (val result = withContext(Dispatchers.IO) { api.state(host, port, key) }) {
-                is ApiResult.Success -> applyConnected(host, port, key, result.value)
+                is ApiResult.Success -> {
+                    succeeded = true
+                    applyConnected(host, port, key, result.value)
+                }
                 is ApiResult.HttpError -> {
                     AppLog.w(
                         TAG_CONNECT,
@@ -394,7 +482,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             isConnecting = false
+            // On success the controller-state collector clears the flag when
+            // it mirrors connected=true; clearing it here could bounce the
+            // optimistic telemetry landing to the form for a frame.
+            if (auto && !succeeded) isAutoConnecting = false
         }
+        return job
     }
 
     private fun applyConnected(host: String, port: Int, key: String, state: ScooterState) {
@@ -404,7 +497,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 "speed=${state.speedKmh} odometer=${state.odometerKm}",
         )
         // The controller polls from now on; the foreground service keeps the
-        // process alive when this screen goes away.
+        // process alive when this screen goes away. startSession re-persists
+        // recording-enabled, undoing any earlier explicit disconnect.
+        explicitlyDisconnected = false
         controller.startSession(host, port, key, state)
         RideRecordingService.ensure(getApplication())
     }
@@ -416,6 +511,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        // Explicit disconnect is terminal for auto-connect: cancel any
+        // in-flight startup attempt, remember it for this process, and let
+        // the controller persist recording-enabled = false so the next cold
+        // start lands on the form instead of reconnecting.
+        explicitlyDisconnected = true
+        autoConnectJob?.cancel()
+        autoConnectJob = null
+        isAutoConnecting = false
+        isConnecting = false
         controller.disconnect()
         healthMessage = null
         connectionError = null

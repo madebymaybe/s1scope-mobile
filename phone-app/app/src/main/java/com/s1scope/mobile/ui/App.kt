@@ -19,7 +19,11 @@ import com.s1scope.mobile.AppViewModel
 
 @Composable
 fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
-    var screen by rememberSaveable { mutableStateOf(AppScreen.CONNECT) }
+    // A configured user lands on telemetry (already connected, or while the
+    // one startup auto-reconnect runs); everyone else starts on the form.
+    var screen by rememberSaveable {
+        mutableStateOf(initialScreen(viewModel.startupDecision))
+    }
 
     // Android 13+: the ongoing ride notification needs POST_NOTIFICATIONS.
     // Denying it does not stop the foreground service, it only hides the
@@ -40,13 +44,17 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
     }
     val backDestination = backTarget(screen, viewModel.isConnected)
 
-    // Connecting enters the live screen; losing the connection returns to it.
-    LaunchedEffect(viewModel.isConnected) {
-        if (viewModel.isConnected) {
-            if (screen == AppScreen.CONNECT) screen = AppScreen.TELEMETRY
-        } else if (screen == AppScreen.TELEMETRY) {
-            screen = AppScreen.CONNECT
-        }
+    // Connecting (including a successful startup auto-reconnect) enters the
+    // live screen; losing the connection returns to the form — unless a
+    // startup auto-reconnect is still in flight, which holds the optimistic
+    // telemetry landing until it succeeds or fails. See
+    // screenAfterConnectionChange.
+    LaunchedEffect(viewModel.isConnected, viewModel.isAutoConnecting) {
+        screen = screenAfterConnectionChange(
+            current = screen,
+            isConnected = viewModel.isConnected,
+            isAutoConnecting = viewModel.isAutoConnecting,
+        )
     }
 
     // One back path for the hardware/system button and the on-screen Back
