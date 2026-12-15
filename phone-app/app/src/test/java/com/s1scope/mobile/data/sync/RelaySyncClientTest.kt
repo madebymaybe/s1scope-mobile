@@ -22,11 +22,14 @@ import com.olaha.sync.v1.StoredAck
 import io.grpc.ManagedChannel
 import io.grpc.inprocess.InProcessChannelBuilder
 import io.grpc.inprocess.InProcessServerBuilder
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -210,6 +213,56 @@ class RelaySyncClientTest {
             assertEquals(0, store.storedCount())
             assertEquals(1, client.status.value.decodeErrors)
         }
+    }
+
+    @Test(timeout = 15_000)
+    fun `pre-auth establishment times out when the endpoint never answers`() = runBlocking {
+        // The cellular symptom at session level: the hello send hangs queued
+        // and no challenge ever arrives. The local pre-auth budget must abort
+        // the session (not hang on challenge.await(), and not wait out any
+        // longer relay budget) with a transient timeout failure the loop can
+        // demote and fall back from.
+        val hanging = object : RelayConnection {
+            override suspend fun send(frame: PhoneFrame) {
+                awaitCancellation()
+            }
+
+            override fun deliveries(): Flow<PhoneDelivery> = flow {
+                awaitCancellation()
+            }
+
+            override fun close() = Unit
+        }
+        val client = RelaySyncClient(
+            store = InMemorySyncStore(),
+            config = {
+                RelaySyncConfig(host = "in-process", port = 1, enabled = true, phoneIdHex = phoneIdHex)
+            },
+            localPreAuthTimeoutMs = 250,
+        )
+        val local = SyncEndpoint(
+            kind = SyncTransportKind.LOCAL_SCOOTER,
+            host = "192.168.29.93",
+            port = SyncEndpoint.LOCAL_SYNC_PORT,
+            tls = false,
+            apiKey = "secret-key",
+        )
+
+        var failure: Throwable? = null
+        val startedNanos = System.nanoTime()
+        try {
+            withTimeout(10_000) { client.runSession(hanging, local) }
+        } catch (error: Throwable) {
+            failure = error
+        }
+        val elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000
+
+        assertTrue(
+            "expected a pre-auth timeout, got $failure",
+            failure is SyncPreAuthTimeoutException,
+        )
+        assertTrue("timed out promptly (took ${elapsedMs}ms)", elapsedMs < 5_000)
+        assertEquals("192.168.29.93", client.status.value.endpointHost)
     }
 
     // --- harness ----------------------------------------------------------

@@ -5,11 +5,76 @@ import kotlinx.coroutines.flow.emptyFlow
 import java.io.Closeable
 
 /**
- * Source of default-network changes while relay sync runs.
+ * Transport kinds of the default network, as reported by Android's
+ * `NetworkCapabilities` (see `AndroidNetworkMonitor`). Kept Android-free so
+ * endpoint selection and auto-connect decisions are JVM-testable: the Android
+ * implementation maps platform transports onto these values, everything else
+ * reasons only about this enum.
+ */
+enum class NetworkTransport { WIFI, ETHERNET, CELLULAR, VPN, OTHER }
+
+/**
+ * Kind of the current default network. [CELLULAR] means cellular-only: no
+ * Wi-Fi/Ethernet/VPN transport is present, so a private LAN address (the
+ * scooter's home address) cannot be reachable. [VPN] is reported when a VPN
+ * rides over cellular/the detected transport, because such a network may
+ * legitimately reach the scooter LAN. [NONE] is a known absence of a default
+ * network; [UNKNOWN] means the platform could not be asked (tests, no
+ * monitor, unrecognised transports) and callers preserve the historic
+ * local-first behaviour for it.
+ */
+enum class DefaultNetworkKind {
+    WIFI,
+    ETHERNET,
+    CELLULAR,
+    VPN,
+    NONE,
+    UNKNOWN,
+    ;
+
+    /** True when a saved private-LAN host cannot be reached on this network. */
+    fun isCellularOnly(): Boolean = this == CELLULAR
+
+    companion object {
+        /**
+         * Maps the transports of the default network onto a kind.
+         *
+         * Priority is deliberate: Wi-Fi and Ethernet prove a local network,
+         * and a VPN (even over cellular) may route to the scooter LAN, so all
+         * three outrank bare cellular. An active network whose transports are
+         * all unrecognised is [UNKNOWN]; [hasActiveNetwork] false is [NONE].
+         */
+        fun fromTransports(
+            hasActiveNetwork: Boolean,
+            transports: Collection<NetworkTransport>,
+        ): DefaultNetworkKind {
+            if (!hasActiveNetwork) return NONE
+            val present = transports.toSet()
+            return when {
+                NetworkTransport.WIFI in present -> WIFI
+                NetworkTransport.ETHERNET in present -> ETHERNET
+                NetworkTransport.VPN in present -> VPN
+                NetworkTransport.CELLULAR in present -> CELLULAR
+                else -> UNKNOWN
+            }
+        }
+
+        /** Convenience for a known-active network: [fromTransports] with `hasActiveNetwork = true`. */
+        fun fromTransports(transports: Collection<NetworkTransport>): DefaultNetworkKind =
+            fromTransports(hasActiveNetwork = true, transports = transports)
+    }
+}
+
+/**
+ * Source of default-network changes while relay sync runs, plus the kind of
+ * the current default network.
  *
  * The flow registers the platform callback when collection starts and
  * unregisters it when the collection is cancelled, so the registration lives
- * exactly as long as the reconnect loop.
+ * exactly as long as the reconnect loop. [currentKind] is a cheap synchronous
+ * read used when (re)building endpoint inputs for each attempt; the default
+ * implementation reports [DefaultNetworkKind.UNKNOWN] (historic behaviour:
+ * local-first).
  */
 interface NetworkMonitor : Closeable {
 
@@ -20,12 +85,16 @@ interface NetworkMonitor : Closeable {
      */
     fun changes(): Flow<Unit>
 
+    /** Kind of the default network right now, or [DefaultNetworkKind.UNKNOWN] when it cannot be known. */
+    fun currentKind(): DefaultNetworkKind = DefaultNetworkKind.UNKNOWN
+
     override fun close() {}
 
     companion object {
         /** No connectivity source (unit tests, platforms without one). */
         val None: NetworkMonitor = object : NetworkMonitor {
             override fun changes(): Flow<Unit> = emptyFlow()
+            override fun currentKind(): DefaultNetworkKind = DefaultNetworkKind.UNKNOWN
         }
     }
 }

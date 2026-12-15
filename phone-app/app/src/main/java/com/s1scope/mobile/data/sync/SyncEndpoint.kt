@@ -27,6 +27,26 @@ data class SyncEndpoint(
 ) {
     val label: String get() = kind.label
 
+    /**
+     * Budget for establishing an authenticated session (connect, hello,
+     * challenge, authentication frame). A local endpoint is on the same LAN,
+     * so a private address that does not answer within a few seconds will
+     * not answer at all — demote it fast and fall back to the relay instead
+     * of leaving the UI on "Authenticating…" for the relay's longer budget.
+     */
+    val preAuthTimeoutMs: Long
+        get() = when (kind) {
+            SyncTransportKind.LOCAL_SCOOTER -> LOCAL_PRE_AUTH_TIMEOUT_MS
+            SyncTransportKind.RELAY -> RELAY_PRE_AUTH_TIMEOUT_MS
+        }
+
+    /** TCP connect budget for the underlying channel; see [preAuthTimeoutMs]. */
+    val connectTimeoutMs: Long
+        get() = when (kind) {
+            SyncTransportKind.LOCAL_SCOOTER -> LOCAL_CONNECT_TIMEOUT_MS
+            SyncTransportKind.RELAY -> RELAY_CONNECT_TIMEOUT_MS
+        }
+
     /** User-facing endpoint, e.g. `Local scooter · 192.168.29.93:50052`. Never contains the API key. */
     fun displayLabel(): String = "$label · $host:$port"
 
@@ -42,6 +62,18 @@ data class SyncEndpoint(
 
         /** gRPC metadata key the local scooter endpoint requires. */
         const val API_KEY_HEADER = "x-api-key"
+
+        /** Pre-auth budget for the LAN endpoint: fail fast, then fall back to the relay. */
+        const val LOCAL_PRE_AUTH_TIMEOUT_MS = 5_000L
+
+        /** Pre-auth budget for the relay (kept from the original single-endpoint client). */
+        const val RELAY_PRE_AUTH_TIMEOUT_MS = 30_000L
+
+        /** TCP connect budget for the LAN endpoint. */
+        const val LOCAL_CONNECT_TIMEOUT_MS = 5_000L
+
+        /** TCP connect budget for the relay: WAN/VPN handshakes get longer than a LAN dial. */
+        const val RELAY_CONNECT_TIMEOUT_MS = 10_000L
 
         /** Relay candidate, or null while the relay settings are disabled/unconfigured. */
         fun relay(config: RelaySyncConfig): SyncEndpoint? {
@@ -103,11 +135,40 @@ data class SyncEndpointInputs(
     val savedApiKey: String? = null,
     val localPort: Int = SyncEndpoint.LOCAL_SYNC_PORT,
     val localTls: Boolean = false,
+    /**
+     * Kind of the current default network. [DefaultNetworkKind.UNKNOWN] (the
+     * default) preserves the historic local-first behaviour.
+     */
+    val networkKind: DefaultNetworkKind = DefaultNetworkKind.UNKNOWN,
+    /**
+     * A live mDNS search on the active network currently proves the scooter
+     * is reachable, even if the default network is cellular (for example a
+     * phone hotspot). A non-blank [discoveredLocalHost] supplied by the app
+     * layer already implies this (it is only passed while searching), but the
+     * flag covers a live discovery whose host is the saved address.
+     */
+    val hasLiveDiscovery: Boolean = false,
 ) {
     /** The persisted "prefer local sync" setting (defaults to true). */
     val preferLocalSync: Boolean get() = relay.preferLocalSync
 
-    fun localCandidate(): SyncEndpoint? = SyncEndpoint.local(
+    /**
+     * Whether the local scooter candidate may be offered at all.
+     *
+     * On a cellular-only default network a saved private LAN address cannot
+     * be reached, so the local candidate is omitted and selection goes
+     * straight to the relay — no 5s/30s wait on an unroutable address. The
+     * exception is a live discovery on the active network. Wi-Fi, Ethernet,
+     * VPN, NONE and UNKNOWN all keep local-first behaviour (UNKNOWN keeps
+     * compatibility with callers/tests that have no network monitor).
+     */
+    val localEligible: Boolean
+        get() = !(networkKind.isCellularOnly() &&
+            discoveredLocalHost.isNullOrBlank() &&
+            !hasLiveDiscovery)
+
+    /** The local candidate when eligible on the current network, or null when omitted. */
+    fun localCandidate(): SyncEndpoint? = if (!localEligible) null else SyncEndpoint.local(
         discoveredHost = discoveredLocalHost,
         savedLanHost = savedLanHost,
         apiKey = savedApiKey,
@@ -127,10 +188,18 @@ data class SyncEndpointInputs(
  * a local phone is connected, so preferring local is both faster and safe.
  * A [sticky] endpoint that is still a candidate and not [excluded] wins over
  * the preference order until its session disconnects.
+ *
+ * Network awareness: on a cellular-only default network the local candidate
+ * is omitted entirely (see [SyncEndpointInputs.localEligible]) unless a live
+ * discovery proves reachability, so away-from-home selection goes straight
+ * to the relay. Stickiness cannot resurrect an omitted candidate.
  */
 object SyncEndpointPolicy {
 
-    /** Ordered candidates for [inputs]: local first when preferred, then relay. */
+    /** Whether [inputs] may offer the local scooter candidate on the current network. */
+    fun isLocalEligible(inputs: SyncEndpointInputs): Boolean = inputs.localEligible
+
+    /** Ordered candidates for [inputs]: local first when preferred and eligible, then relay. */
     fun candidates(inputs: SyncEndpointInputs): List<SyncEndpoint> {
         val local = if (inputs.preferLocalSync) inputs.localCandidate() else null
         val relay = inputs.relayCandidate()

@@ -12,6 +12,10 @@ import kotlinx.coroutines.channels.Channel as CoroutineChannel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.consumeAsFlow
 import java.io.Closeable
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import javax.net.SocketFactory
 
 /**
  * Outbound-only transport to a sync endpoint.
@@ -72,7 +76,11 @@ object SyncMetadata {
  * the authenticity of routed records.
  *
  * Construct from a [SyncEndpoint] in production code: the local endpoint gets
- * the `x-api-key` interceptor, the relay endpoint gets none.
+ * the `x-api-key` interceptor, the relay endpoint gets none, and each kind
+ * gets its own TCP connect timeout ([SyncEndpoint.connectTimeoutMs]: short
+ * for the LAN endpoint so an unreachable private address fails fast, longer
+ * for the relay). The in-process test constructors below own no channel and
+ * are unaffected by these timeouts.
  */
 class GrpcRelayTransport private constructor(
     private val channel: ManagedChannel,
@@ -81,17 +89,25 @@ class GrpcRelayTransport private constructor(
 ) : RelayTransport {
 
     constructor(host: String, port: Int, tls: Boolean) : this(
-        buildSyncChannel(host, port, tls), true, null,
+        buildSyncChannel(host, port, tls, SyncEndpoint.RELAY_CONNECT_TIMEOUT_MS), true, null,
     )
 
     /** [apiKey] is attached as `x-api-key` metadata when non-blank; callers pass it only for the local endpoint. */
-    constructor(host: String, port: Int, tls: Boolean, apiKey: String?) : this(
-        buildSyncChannel(host, port, tls), true, SyncMetadata.interceptorForApiKey(apiKey),
+    constructor(
+        host: String,
+        port: Int,
+        tls: Boolean,
+        apiKey: String?,
+        connectTimeoutMs: Long = SyncEndpoint.RELAY_CONNECT_TIMEOUT_MS,
+    ) : this(
+        buildSyncChannel(host, port, tls, connectTimeoutMs),
+        true,
+        SyncMetadata.interceptorForApiKey(apiKey),
     )
 
-    /** Production constructor: metadata follows the endpoint kind (local only). */
+    /** Production constructor: metadata and connect timeout follow the endpoint kind. */
     constructor(endpoint: SyncEndpoint) : this(
-        buildSyncChannel(endpoint.host, endpoint.port, endpoint.tls),
+        buildSyncChannel(endpoint.host, endpoint.port, endpoint.tls, endpoint.connectTimeoutMs),
         true,
         SyncMetadata.interceptorFor(endpoint),
     )
@@ -115,10 +131,75 @@ class GrpcRelayTransport private constructor(
     }
 }
 
-private fun buildSyncChannel(host: String, port: Int, tls: Boolean): ManagedChannel =
+private fun buildSyncChannel(
+    host: String,
+    port: Int,
+    tls: Boolean,
+    connectTimeoutMs: Long,
+): ManagedChannel =
     OkHttpChannelBuilder.forAddress(host, port).apply {
         if (tls) useTransportSecurity() else usePlaintext()
+        // grpc-okhttp's builder has no connectTimeout: its transport dials
+        // via socketFactory.createSocket(host, port), which blocks until the
+        // OS TCP timeout for a black-holed address (exactly the private LAN
+        // address dialled from cellular). Bound the dial per endpoint kind
+        // with a socket factory instead; the client's pre-auth timer
+        // backstops the coroutine side. In-process test channels never go
+        // through here.
+        socketFactory(ConnectTimeoutSocketFactory(connectTimeoutMs))
     }.build()
+
+/**
+ * [SocketFactory] whose connected sockets honour a connect timeout.
+ *
+ * The no-arg variant keeps the platform contract (an unconnected socket);
+ * the host/port variants create an unconnected socket from the default
+ * factory and `connect` it with the budget, so an unreachable address fails
+ * in seconds instead of hanging a transport thread until the OS gives up.
+ * On failure the half-open socket is closed before rethrowing.
+ */
+internal class ConnectTimeoutSocketFactory(
+    private val connectTimeoutMs: Long,
+    private val delegate: SocketFactory = SocketFactory.getDefault(),
+) : SocketFactory() {
+
+    private val timeoutMs: Int = connectTimeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+
+    override fun createSocket(): Socket = delegate.createSocket()
+
+    override fun createSocket(host: String?, port: Int): Socket =
+        connected(InetSocketAddress(host, port))
+
+    override fun createSocket(address: InetAddress?, port: Int): Socket =
+        connected(InetSocketAddress(address, port))
+
+    override fun createSocket(
+        host: String?,
+        port: Int,
+        localHost: InetAddress?,
+        localPort: Int,
+    ): Socket = connected(InetSocketAddress(host, port), InetSocketAddress(localHost, localPort))
+
+    override fun createSocket(
+        address: InetAddress?,
+        port: Int,
+        localAddress: InetAddress?,
+        localPort: Int,
+    ): Socket =
+        connected(InetSocketAddress(address, port), InetSocketAddress(localAddress, localPort))
+
+    private fun connected(remote: InetSocketAddress, local: InetSocketAddress? = null): Socket {
+        val socket = delegate.createSocket()
+        try {
+            if (local != null) socket.bind(local)
+            socket.connect(remote, timeoutMs)
+            return socket
+        } catch (error: Exception) {
+            runCatching { socket.close() }
+            throw error
+        }
+    }
+}
 
 private class GrpcRelayConnection(
     stub: PhoneRelayGrpcKt.PhoneRelayCoroutineStub,

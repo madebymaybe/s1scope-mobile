@@ -91,10 +91,121 @@ class AppNavigationTest {
 
     @Test
     fun `a finished attempt without a connection returns to the form`() {
-        // Covers both auto-connect failure and an explicit disconnect.
+        // No configured session (historic two/three-argument call): a failed
+        // attempt, or an explicit disconnect, lands back on the form.
         assertEquals(
             AppScreen.CONNECT,
             screenAfterConnectionChange(AppScreen.TELEMETRY, isConnected = false, isAutoConnecting = false),
+        )
+    }
+
+    @Test
+    fun `away from home with a configured session stays on telemetry`() {
+        // Cellular startup: the LAN attempt is skipped or fails unreachable,
+        // the user is configured, and home must not bounce to the form.
+        assertEquals(
+            AppScreen.TELEMETRY,
+            screenAfterConnectionChange(
+                AppScreen.TELEMETRY,
+                isConnected = false,
+                isAutoConnecting = false,
+                hasConfiguredSession = true,
+            ),
+        )
+        assertEquals(
+            AppScreen.TELEMETRY,
+            screenAfterConnectionChange(
+                AppScreen.TELEMETRY,
+                isConnected = false,
+                isAutoConnecting = false,
+                hasConfiguredSession = true,
+                explicitlyDisconnected = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `explicit disconnect returns to the form even with a configured session`() {
+        assertEquals(
+            AppScreen.CONNECT,
+            screenAfterConnectionChange(
+                AppScreen.TELEMETRY,
+                isConnected = false,
+                isAutoConnecting = false,
+                hasConfiguredSession = true,
+                explicitlyDisconnected = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `no configured session still returns to the form when disconnected`() {
+        assertEquals(
+            AppScreen.CONNECT,
+            screenAfterConnectionChange(
+                AppScreen.TELEMETRY,
+                isConnected = false,
+                isAutoConnecting = false,
+                hasConfiguredSession = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `away user lands on telemetry at startup`() {
+        assertEquals(
+            AppScreen.TELEMETRY,
+            initialScreen(AutoConnectDecision.AWAY_FROM_SCOOTER),
+        )
+    }
+
+    @Test
+    fun `history and relay return to telemetry for a configured away user`() {
+        assertEquals(
+            AppScreen.TELEMETRY,
+            backTarget(AppScreen.HISTORY, isConnected = false, hasConfiguredSession = true),
+        )
+        assertEquals(
+            AppScreen.TELEMETRY,
+            backTarget(AppScreen.RELAY, isConnected = false, hasConfiguredSession = true),
+        )
+    }
+
+    @Test
+    fun `history and relay return to the form after an explicit disconnect`() {
+        assertEquals(
+            AppScreen.CONNECT,
+            backTarget(
+                AppScreen.HISTORY,
+                isConnected = false,
+                hasConfiguredSession = true,
+                explicitlyDisconnected = true,
+            ),
+        )
+        assertEquals(
+            AppScreen.CONNECT,
+            backTarget(
+                AppScreen.RELAY,
+                isConnected = false,
+                hasConfiguredSession = true,
+                explicitlyDisconnected = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `history and relay return to the form without a configured session`() {
+        assertEquals(
+            AppScreen.CONNECT,
+            backTarget(AppScreen.HISTORY, isConnected = false, hasConfiguredSession = false),
+        )
+        assertEquals(
+            AppScreen.CONNECT,
+            backTarget(AppScreen.RELAY, isConnected = false, hasConfiguredSession = false),
+        )
+        assertEquals(
+            AppScreen.TELEMETRY,
+            backTarget(AppScreen.RELAY, isConnected = true, hasConfiguredSession = false),
         )
     }
 

@@ -1,5 +1,6 @@
 package com.s1scope.mobile.data
 
+import com.s1scope.mobile.data.sync.DefaultNetworkKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -14,6 +15,8 @@ class AutoConnectRulesTest {
         recordingEnabled: Boolean = true,
         alreadyConnected: Boolean = false,
         explicitlyDisconnected: Boolean = false,
+        networkKind: DefaultNetworkKind = DefaultNetworkKind.UNKNOWN,
+        hasDiscoveredLocalHost: Boolean = false,
     ) = AutoConnectInputs(
         savedHost = savedHost,
         savedPort = savedPort,
@@ -21,6 +24,8 @@ class AutoConnectRulesTest {
         recordingEnabled = recordingEnabled,
         alreadyConnected = alreadyConnected,
         explicitlyDisconnected = explicitlyDisconnected,
+        networkKind = networkKind,
+        hasDiscoveredLocalHost = hasDiscoveredLocalHost,
     )
 
     @Test
@@ -91,6 +96,80 @@ class AutoConnectRulesTest {
                     recordingEnabled = false,
                     alreadyConnected = true,
                 ),
+            ),
+        )
+    }
+
+    // --- away from home (cellular) -------------------------------------------
+
+    @Test
+    fun `cellular-only skips the LAN attempt and reports away`() {
+        val away = inputs(networkKind = DefaultNetworkKind.CELLULAR)
+
+        assertEquals(AutoConnectDecision.AWAY_FROM_SCOOTER, AutoConnectRules.decide(away))
+        assertFalse(
+            "the saved private LAN host must not be dialled over cellular",
+            AutoConnectRules.shouldAttemptLanReconnect(away),
+        )
+        assertTrue(AutoConnectRules.isAwayOnCellular(away))
+    }
+
+    @Test
+    fun `cellular with a live discovery still attempts the reconnect`() {
+        val hotspot = inputs(
+            networkKind = DefaultNetworkKind.CELLULAR,
+            hasDiscoveredLocalHost = true,
+        )
+
+        assertEquals(AutoConnectDecision.ATTEMPT_RECONNECT, AutoConnectRules.decide(hotspot))
+        assertTrue(AutoConnectRules.shouldAttemptLanReconnect(hotspot))
+    }
+
+    @Test
+    fun `wifi ethernet vpn and unknown attempt the reconnect as before`() {
+        listOf(
+            DefaultNetworkKind.WIFI,
+            DefaultNetworkKind.ETHERNET,
+            DefaultNetworkKind.VPN,
+            DefaultNetworkKind.NONE,
+            DefaultNetworkKind.UNKNOWN,
+        ).forEach { kind ->
+            assertEquals(
+                "kind=$kind",
+                AutoConnectDecision.ATTEMPT_RECONNECT,
+                AutoConnectRules.decide(inputs(networkKind = kind)),
+            )
+        }
+    }
+
+    @Test
+    fun `cellular does not resurrect a missing or disabled prior session`() {
+        assertEquals(
+            AutoConnectDecision.SHOW_CONNECTION_FORM,
+            AutoConnectRules.decide(
+                inputs(networkKind = DefaultNetworkKind.CELLULAR, savedHost = ""),
+            ),
+        )
+        assertEquals(
+            AutoConnectDecision.SHOW_CONNECTION_FORM,
+            AutoConnectRules.decide(
+                inputs(networkKind = DefaultNetworkKind.CELLULAR, recordingEnabled = false),
+            ),
+        )
+        assertEquals(
+            AutoConnectDecision.SHOW_CONNECTION_FORM,
+            AutoConnectRules.decide(
+                inputs(networkKind = DefaultNetworkKind.CELLULAR, explicitlyDisconnected = true),
+            ),
+        )
+    }
+
+    @Test
+    fun `already connected on cellular still lands on telemetry`() {
+        assertEquals(
+            AutoConnectDecision.ALREADY_CONNECTED,
+            AutoConnectRules.decide(
+                inputs(networkKind = DefaultNetworkKind.CELLULAR, alreadyConnected = true),
             ),
         )
     }

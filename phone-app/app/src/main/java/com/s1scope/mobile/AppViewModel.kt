@@ -81,6 +81,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // remote fallback, while the saved LAN host/API key (read fresh from the
     // store, so a re-pair takes effect without a restart) and the latest
     // mDNS result describe the preferred local scooter endpoint.
+    // One monitor instance feeds both endpoint selection (via the client and
+    // the inputs below) and the startup LAN auto-connect decision, so all
+    // three agree on whether the default network is cellular-only.
+    private val networkMonitor = AndroidNetworkMonitor(application)
     private val relayClient = RelaySyncClient(
         syncRepository,
         config = { relayConfig },
@@ -99,9 +103,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 },
                 savedLanHost = lan.host,
                 savedApiKey = lan.apiKey,
+                networkKind = networkMonitor.currentKind(),
+                hasLiveDiscovery = discoverySnapshot.searching &&
+                    discoverySnapshot.scooters.isNotEmpty(),
             )
         },
-        networkMonitor = AndroidNetworkMonitor(application),
+        networkMonitor = networkMonitor,
         // drop(1): the StateFlow's initial snapshot is not a *change* and
         // must not eat the sync loop's first backoff.
         discoveryUpdates = discovery.state
@@ -135,17 +142,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * True while the single startup auto-reconnect attempt is in flight.
-     * Cleared on failure (the form then shows the error) or when the
-     * controller reports connected, never merely when the HTTP call returns.
+     * Cleared on failure or when the controller reports connected, never
+     * merely when the HTTP call returns. A network failure while away keeps
+     * the configured home landing (see [hasConfiguredSession]); only a
+     * terminal HTTP rejection or an explicit disconnect returns to the form.
      */
     var isAutoConnecting by mutableStateOf(false)
+        private set
+
+    /**
+     * True when a usable prior session exists (saved connection left enabled,
+     * or a session connected in this process). While true, losing the LAN
+     * link — cellular away-from-home above all — keeps the user on the
+     * telemetry/home screen in the away/relay state instead of bouncing to
+     * the connection form. Cleared by an explicit disconnect (and by a
+     * terminal LAN rejection), set again on a successful connect.
+     */
+    var hasConfiguredSession by mutableStateOf(false)
+        private set
+
+    /**
+     * The user explicitly disconnected in this process (or the controller
+     * terminally disconnected, e.g. a 401): suppresses auto-connect and
+     * returns the UI to the connection form. Read by the navigation layer.
+     */
+    var explicitlyDisconnected by mutableStateOf(false)
         private set
 
     // One auto-connect attempt per ViewModel/process lifetime: a failure or
     // an explicit disconnect must never turn into a retry loop.
     private var autoConnectAttempted = false
     private var autoConnectJob: Job? = null
-    private var explicitlyDisconnected = false
     var connectionError by mutableStateOf<String?>(null)
     var healthMessage by mutableStateOf<String?>(null)
         private set
@@ -257,8 +284,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 recordingEnabled = settingsStore.isRecordingEnabled(),
                 alreadyConnected = alreadyConnected,
                 explicitlyDisconnected = false,
+                networkKind = networkMonitor.currentKind(),
+                hasDiscoveredLocalHost = discovery.state.value.searching &&
+                    discovery.state.value.scooters.isNotEmpty(),
             ),
         )
+        hasConfiguredSession =
+            startupDecision != AutoConnectDecision.SHOW_CONNECTION_FORM
 
         packCapacityWh = settingsStore.packCapacityWh()
         packCapacityWhInput = packCapacityWh?.let(PackCapacityRules::format) ?: ""
@@ -294,6 +326,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 rideId = state.rideId
                 rideSampleCount = state.rideSampleCount
                 rideDistanceKm = state.rideDistanceKm
+                if (!state.connected && !settingsStore.isRecordingEnabled()) {
+                    // The controller disconnected terminally (its disconnect()
+                    // persists recordingEnabled = false — e.g. a 401 mid-poll),
+                    // beyond our own explicit disconnect which already set
+                    // these. An away-from-home startup keeps the persisted
+                    // flag true, so it is untouched and stays on home.
+                    hasConfiguredSession = false
+                    explicitlyDisconnected = true
+                }
                 when {
                     state.error != null -> connectionError = state.error
                     state.connected -> connectionError = null
@@ -314,11 +355,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * The one startup reconnect attempt for a previously enabled session.
-     * Runs at most once per ViewModel lifetime: on failure `connectionError`
-     * is left set for the connection form and `isAutoConnecting` clears,
-     * which lands the UI back on the form — with no retry loop. On success
-     * the controller state collector above flips `isConnected` (and clears
-     * `isAutoConnecting`) and the UI lands on telemetry.
+     * Runs at most once per ViewModel lifetime, with no retry loop.
+     *
+     * Away from home this is skipped entirely: on a cellular-only default
+     * network the saved private-LAN host cannot answer, so there is no HTTP
+     * attempt to wait out — the user stays on telemetry in the away state
+     * and relay sync (started in `init`) carries the session. The startup
+     * decision already encodes this ([AutoConnectDecision.AWAY_FROM_SCOOTER]
+     * never reaches here); the guard below keeps it true if the network
+     * changed between the decision and this call. On a network failure at
+     * home the attempt likewise leaves the configured home landing in place
+     * (away state, relay syncing); only a terminal HTTP rejection returns
+     * to the form with the error. On success the controller state collector
+     * flips `isConnected` (and clears `isAutoConnecting`) and the UI is on
+     * live telemetry.
      */
     private fun attemptAutoConnectOnLaunch(saved: ConnectionSettings) {
         if (autoConnectAttempted || explicitlyDisconnected) return
@@ -327,6 +377,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val port = saved.port.takeIf { it in 1..65535 } ?: return
         val key = ConnectionSettingsRules.normalizeApiKey(saved.apiKey)
         if (host.isEmpty() || key.isEmpty()) return
+        val hasLiveDiscovery = discovery.state.value.searching &&
+            discovery.state.value.scooters.isNotEmpty()
+        if (networkMonitor.currentKind().isCellularOnly() && !hasLiveDiscovery) {
+            AppLog.i(
+                TAG_CONNECT,
+                "auto-connect skipped: cellular-only network, away from scooter LAN; " +
+                    "relay sync continues",
+            )
+            return
+        }
         // Set synchronously (before any composition reads it) so the
         // optimistic telemetry landing is held while the attempt runs.
         isAutoConnecting = true
@@ -513,9 +573,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         "connect http ${result.status}: ${LogMasking.detail(result.detail)}",
                     )
                     connectionError = result.userMessage
+                    if (auto) {
+                        // The scooter answered and rejected us (bad key /
+                        // wrong endpoint): that will not fix itself by
+                        // staying away, so drop the configured home landing
+                        // and let the form show the error — the historic
+                        // behaviour for a reachable-but-rejecting scooter.
+                        // A pure network failure (away) keeps the landing.
+                        hasConfiguredSession = false
+                        explicitlyDisconnected = true
+                    }
                 }
                 is ApiResult.NetworkError -> {
                     AppLog.w(TAG_CONNECT, "connect network error: ${result.message}")
+                    // Away/unreachable: keep hasConfiguredSession so the UI
+                    // stays on telemetry in the away/relay state rather
+                    // than bouncing to the form; the connection card does
+                    // not present this as a terminal error while away.
                     connectionError = result.message
                 }
             }
@@ -538,6 +612,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // process alive when this screen goes away. startSession re-persists
         // recording-enabled, undoing any earlier explicit disconnect.
         explicitlyDisconnected = false
+        hasConfiguredSession = true
         controller.startSession(host, port, key, state)
         RideRecordingService.ensure(getApplication())
         // A fresh LAN host/API key may make the local sync endpoint usable
@@ -559,6 +634,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // the controller persist recording-enabled = false so the next cold
         // start lands on the form instead of reconnecting.
         explicitlyDisconnected = true
+        hasConfiguredSession = false
         autoConnectJob?.cancel()
         autoConnectJob = null
         isAutoConnecting = false

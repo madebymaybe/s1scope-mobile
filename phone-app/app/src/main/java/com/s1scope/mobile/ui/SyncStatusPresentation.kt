@@ -3,6 +3,7 @@ package com.s1scope.mobile.ui
 import com.s1scope.mobile.data.sync.ReconnectReason
 import com.s1scope.mobile.data.sync.SyncPhase
 import com.s1scope.mobile.data.sync.SyncStatus
+import com.s1scope.mobile.data.sync.SyncTransportKind
 
 /** One label/value row in the relay status list. */
 data class SyncStatusItem(val label: String, val value: String)
@@ -48,6 +49,138 @@ fun syncBanner(status: SyncStatus, nowMillis: Long): String? {
         else -> "Retrying in ${seconds}s…"
     }
     return "$state $retry"
+}
+
+/** Tone of the telemetry connection pill, mapped to theme colours by the card. */
+enum class TelemetryConnectionTone { SUCCESS, WARNING, INFO, ERROR }
+
+/** Friendly home/away state for the telemetry connection card. */
+data class TelemetryConnectionPresentation(
+    val label: String,
+    val detail: String? = null,
+    val tone: TelemetryConnectionTone = TelemetryConnectionTone.INFO,
+)
+
+/**
+ * Connection-card state for the telemetry (home) screen.
+ *
+ * LAN-live states keep their historic labels ("Connected · streaming" etc.).
+ * When the LAN link is not live — the user is away from the scooter network,
+ * typically on cellular — the card follows the relay sync state instead:
+ * "Away · relay syncing" while the relay stream is authenticated,
+ * "Away · relay reconnecting" while it retries, and "Away from scooter"
+ * when sync is stopped. Transient LAN unreachability while away is an INFO
+ * state with a last-known-values explanation, never a terminal-looking
+ * error; the technical LAN error stays for the genuine at-home poll-failure
+ * case ([TelemetryConnectionTone.ERROR]).
+ */
+fun telemetryConnectionPresentation(
+    isLanConnected: Boolean,
+    isAutoConnecting: Boolean,
+    lastPollFailed: Boolean,
+    telemetryStatus: String?,
+    syncStatus: SyncStatus,
+    hasConfiguredSession: Boolean,
+): TelemetryConnectionPresentation {
+    val lanLive = isLanConnected && !lastPollFailed
+    val relaySyncing =
+        syncStatus.connected && syncStatus.transportKind == SyncTransportKind.RELAY
+    val localSyncing =
+        syncStatus.connected && syncStatus.transportKind == SyncTransportKind.LOCAL_SCOOTER
+
+    return when {
+        lanLive && telemetryStatus == "active" ->
+            TelemetryConnectionPresentation(
+                "Connected · streaming",
+                tone = TelemetryConnectionTone.SUCCESS,
+            )
+
+        lanLive && telemetryStatus == "vehicle_asleep" ->
+            TelemetryConnectionPresentation(
+                "Connected · vehicle asleep",
+                tone = TelemetryConnectionTone.WARNING,
+            )
+
+        lanLive ->
+            TelemetryConnectionPresentation(
+                "Connected · waiting for data",
+                tone = TelemetryConnectionTone.INFO,
+            )
+
+        localSyncing ->
+            TelemetryConnectionPresentation(
+                "Connected · streaming",
+                tone = TelemetryConnectionTone.SUCCESS,
+            )
+
+        isAutoConnecting ->
+            TelemetryConnectionPresentation(
+                "Connecting…",
+                detail = "Connecting to the saved scooter…",
+                tone = TelemetryConnectionTone.INFO,
+            )
+
+        relaySyncing ->
+            TelemetryConnectionPresentation(
+                "Away · relay syncing",
+                detail = "Away from scooter; relay sync is up to date. " +
+                    "Showing last known values.",
+                tone = TelemetryConnectionTone.INFO,
+            )
+
+        hasConfiguredSession && syncStatus.phase == SyncPhase.ERROR ->
+            TelemetryConnectionPresentation(
+                "Away · relay sync stopped",
+                detail = syncStatus.lastError,
+                tone = TelemetryConnectionTone.ERROR,
+            )
+
+        hasConfiguredSession && syncStatus.running &&
+            (syncStatus.phase == SyncPhase.CONNECTING ||
+                syncStatus.phase == SyncPhase.AUTHENTICATING) ->
+            if (syncStatus.transportKind == SyncTransportKind.LOCAL_SCOOTER) {
+                TelemetryConnectionPresentation(
+                    "Connecting…",
+                    detail = "Away from scooter; trying the scooter network first, " +
+                        "then the relay. Showing last known values.",
+                    tone = TelemetryConnectionTone.INFO,
+                )
+            } else {
+                TelemetryConnectionPresentation(
+                    "Away · connecting via relay…",
+                    detail = "Away from scooter; connecting via relay. " +
+                        "Showing last known values.",
+                    tone = TelemetryConnectionTone.INFO,
+                )
+            }
+
+        hasConfiguredSession && syncStatus.running ->
+            TelemetryConnectionPresentation(
+                "Away · relay reconnecting",
+                detail = "Away from scooter; reconnecting via relay. " +
+                    "Showing last known values.",
+                tone = TelemetryConnectionTone.INFO,
+            )
+
+        hasConfiguredSession ->
+            TelemetryConnectionPresentation(
+                "Away from scooter",
+                detail = "Connect to the scooter network for live values.",
+                tone = TelemetryConnectionTone.INFO,
+            )
+
+        lastPollFailed ->
+            TelemetryConnectionPresentation(
+                "Reconnecting…",
+                tone = TelemetryConnectionTone.ERROR,
+            )
+
+        else ->
+            TelemetryConnectionPresentation(
+                "Not connected",
+                tone = TelemetryConnectionTone.INFO,
+            )
+    }
 }
 
 /**

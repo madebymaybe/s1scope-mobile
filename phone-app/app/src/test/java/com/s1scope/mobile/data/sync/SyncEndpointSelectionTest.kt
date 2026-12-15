@@ -28,12 +28,16 @@ class SyncEndpointSelectionTest {
         savedLanHost: String? = null,
         savedApiKey: String? = null,
         localPort: Int = SyncEndpoint.LOCAL_SYNC_PORT,
+        networkKind: DefaultNetworkKind = DefaultNetworkKind.UNKNOWN,
+        hasLiveDiscovery: Boolean = false,
     ) = SyncEndpointInputs(
         relay = relay,
         discoveredLocalHost = discoveredHost,
         savedLanHost = savedLanHost,
         savedApiKey = savedApiKey,
         localPort = localPort,
+        networkKind = networkKind,
+        hasLiveDiscovery = hasLiveDiscovery,
     )
 
     @Test
@@ -166,6 +170,116 @@ class SyncEndpointSelectionTest {
 
         assertEquals(50099, custom?.port)
         assertEquals(SyncEndpoint.LOCAL_SYNC_PORT, invalid?.port)
+    }
+
+    // --- network-aware eligibility ------------------------------------------
+
+    @Test
+    fun `cellular-only omits the saved local candidate and selects the relay`() {
+        val away = inputs(
+            savedLanHost = "192.168.29.93",
+            savedApiKey = "secret-key",
+            networkKind = DefaultNetworkKind.CELLULAR,
+        )
+
+        assertFalse(SyncEndpointPolicy.isLocalEligible(away))
+        assertNull(away.localCandidate())
+        assertEquals(
+            listOf(SyncTransportKind.RELAY),
+            SyncEndpointPolicy.candidates(away).map { it.kind },
+        )
+        assertEquals(
+            SyncTransportKind.RELAY,
+            SyncEndpointSelector().select(away)?.kind,
+        )
+    }
+
+    @Test
+    fun `cellular with only a local endpoint configured selects nothing`() {
+        val away = inputs(
+            relay = relayConfig.copy(enabled = false),
+            savedLanHost = "192.168.29.93",
+            savedApiKey = "secret-key",
+            networkKind = DefaultNetworkKind.CELLULAR,
+        )
+
+        assertTrue(SyncEndpointPolicy.candidates(away).isEmpty())
+        assertNull(SyncEndpointSelector().select(away))
+    }
+
+    @Test
+    fun `live discovery on cellular keeps the local candidate`() {
+        val discovered = inputs(
+            discoveredHost = "192.168.29.93",
+            savedApiKey = "secret-key",
+            networkKind = DefaultNetworkKind.CELLULAR,
+        )
+        val flagged = inputs(
+            savedLanHost = "192.168.29.93",
+            savedApiKey = "secret-key",
+            networkKind = DefaultNetworkKind.CELLULAR,
+            hasLiveDiscovery = true,
+        )
+
+        assertEquals(
+            SyncTransportKind.LOCAL_SCOOTER,
+            SyncEndpointPolicy.candidates(discovered).first().kind,
+        )
+        assertEquals(
+            SyncTransportKind.LOCAL_SCOOTER,
+            SyncEndpointPolicy.candidates(flagged).first().kind,
+        )
+    }
+
+    @Test
+    fun `wifi ethernet vpn none and unknown all keep local-first`() {
+        listOf(
+            DefaultNetworkKind.WIFI,
+            DefaultNetworkKind.ETHERNET,
+            DefaultNetworkKind.VPN,
+            DefaultNetworkKind.NONE,
+            DefaultNetworkKind.UNKNOWN,
+        ).forEach { kind ->
+            val atHome = inputs(
+                savedLanHost = "192.168.29.93",
+                savedApiKey = "secret-key",
+                networkKind = kind,
+            )
+            assertTrue("kind=$kind must keep local eligible", SyncEndpointPolicy.isLocalEligible(atHome))
+            assertEquals(
+                "kind=$kind must prefer local",
+                SyncTransportKind.LOCAL_SCOOTER,
+                SyncEndpointPolicy.candidates(atHome).first().kind,
+            )
+        }
+    }
+
+    @Test
+    fun `a sticky local endpoint cannot resurrect an omitted cellular candidate`() {
+        val local = SyncEndpoint.local("192.168.29.93", null, "secret-key")!!
+        val away = inputs(
+            savedLanHost = "192.168.29.93",
+            savedApiKey = "secret-key",
+            networkKind = DefaultNetworkKind.CELLULAR,
+        )
+
+        assertEquals(
+            SyncTransportKind.RELAY,
+            SyncEndpointPolicy.select(away, sticky = local, excluded = emptySet())?.kind,
+        )
+    }
+
+    @Test
+    fun `local endpoint budgets are shorter than the relay budgets`() {
+        val local = SyncEndpoint.local("192.168.29.93", null, "secret-key")!!
+        val relay = SyncEndpoint.relay(relayConfig)!!
+
+        assertEquals(5_000L, local.preAuthTimeoutMs)
+        assertEquals(30_000L, relay.preAuthTimeoutMs)
+        assertTrue(local.preAuthTimeoutMs < relay.preAuthTimeoutMs)
+        assertEquals(5_000L, local.connectTimeoutMs)
+        assertEquals(10_000L, relay.connectTimeoutMs)
+        assertTrue(local.connectTimeoutMs < relay.connectTimeoutMs)
     }
 
     // --- selector: fallback, stickiness, re-evaluation ---------------------

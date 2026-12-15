@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -208,6 +209,161 @@ class RelayEndpointFallbackTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    fun `hanging local pre-auth times out fast and falls back to the relay with no backoff`() = runBlocking {
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val relayOpened = Channel<Unit>(Channel.UNLIMITED)
+        val backoffSleeps = Collections.synchronizedList(mutableListOf<Long>())
+        val client = RelaySyncClient(
+            store = InMemorySyncStore(),
+            config = { relayConfig },
+            endpointInputs = {
+                SyncEndpointInputs(
+                    relay = relayConfig,
+                    savedLanHost = "192.168.29.93",
+                    savedApiKey = "secret-key",
+                )
+            },
+            transportFactory = { endpoint ->
+                events += "connect:${endpoint.kind}"
+                object : RelayTransport {
+                    override suspend fun connect(): RelayConnection =
+                        if (endpoint.kind == SyncTransportKind.LOCAL_SCOOTER) {
+                            // Dialled but never answers: the hello send hangs
+                            // and no challenge ever arrives (the cellular
+                            // symptom, at loop level).
+                            NeverAnswerConnection
+                        } else {
+                            HangingConnection(relayOpened)
+                        }
+                }
+            },
+            // Records any backoff sleep; the fallback must not sleep at all
+            // while the relay candidate remains.
+            sleeper = { delayMs -> backoffSleeps += delayMs },
+            dispatcher = coroutineContext.testDispatcher(),
+            // Shrink the production 5s local budget so the test stays quick;
+            // the mechanism (timer -> demote -> immediate fallback) is the same.
+            localPreAuthTimeoutMs = 300,
+            relayPreAuthTimeoutMs = 5_000,
+        )
+        val scope = testScope()
+
+        try {
+            assertTrue(client.start(scope))
+            withTimeout(TIMEOUT_MS) { relayOpened.receive() }
+
+            assertEquals(
+                listOf("connect:LOCAL_SCOOTER", "connect:RELAY"),
+                events.toList(),
+            )
+            assertTrue(
+                "fallback after a pre-auth demotion must not back off first: $backoffSleeps",
+                backoffSleeps.isEmpty(),
+            )
+            assertEquals(
+                "Relay · 95.135.166.158:50051",
+                client.status.value.transportLabel,
+            )
+        } finally {
+            client.stop()
+            scope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun `cellular default network selects the relay without trying local`() = runBlocking {
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val relayOpened = Channel<Unit>(Channel.UNLIMITED)
+        // The app-supplied inputs carry no network kind; the client's monitor
+        // is authoritative and must exclude the saved LAN candidate itself.
+        val monitor = MutableKindNetworkMonitor(DefaultNetworkKind.CELLULAR)
+        val client = RelaySyncClient(
+            store = InMemorySyncStore(),
+            config = { relayConfig },
+            endpointInputs = {
+                SyncEndpointInputs(
+                    relay = relayConfig,
+                    savedLanHost = "192.168.29.93",
+                    savedApiKey = "secret-key",
+                )
+            },
+            transportFactory = { endpoint ->
+                EndpointFakeTransport(endpoint, events, failWith = null, opened = relayOpened)
+            },
+            sleeper = {},
+            dispatcher = coroutineContext.testDispatcher(),
+            networkMonitor = monitor,
+        )
+        val scope = testScope()
+
+        try {
+            assertTrue(client.start(scope))
+            withTimeout(TIMEOUT_MS) { relayOpened.receive() }
+
+            assertEquals("only the relay is dialled on cellular", listOf("connect:RELAY"), events.toList())
+            assertEquals(
+                "Relay · 95.135.166.158:50051",
+                client.status.value.transportLabel,
+            )
+        } finally {
+            client.stop()
+            scope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun `network change to cellular closes the local session and reselects the relay`() = runBlocking {
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val opened = Channel<Unit>(Channel.UNLIMITED)
+        val monitor = MutableKindNetworkMonitor(DefaultNetworkKind.WIFI)
+        val client = RelaySyncClient(
+            store = InMemorySyncStore(),
+            config = { relayConfig },
+            endpointInputs = {
+                SyncEndpointInputs(
+                    relay = relayConfig,
+                    savedLanHost = "192.168.29.93",
+                    savedApiKey = "secret-key",
+                )
+            },
+            transportFactory = { endpoint ->
+                EndpointFakeTransport(endpoint, events, failWith = null, opened = opened)
+            },
+            sleeper = {},
+            dispatcher = coroutineContext.testDispatcher(),
+            networkMonitor = monitor,
+        )
+        val scope = testScope()
+
+        try {
+            assertTrue(client.start(scope))
+            withTimeout(TIMEOUT_MS) { opened.receive() }
+            assertEquals(
+                "Local scooter · 192.168.29.93:50052",
+                client.status.value.transportLabel,
+            )
+
+            // Leaving home Wi-Fi for cellular: the local stream is closed
+            // first, then selection (now cellular-only) picks the relay.
+            monitor.kind = DefaultNetworkKind.CELLULAR
+            monitor.emit()
+
+            withTimeout(TIMEOUT_MS) { opened.receive() }
+            assertEquals(
+                listOf("connect:LOCAL_SCOOTER", "connect:RELAY"),
+                events.toList(),
+            )
+            assertEquals(
+                "Relay · 95.135.166.158:50051",
+                client.status.value.transportLabel,
+            )
+        } finally {
+            client.stop()
+            scope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
     @Test
     fun `no candidate endpoint keeps the client disabled`() {
         val client = RelaySyncClient(
@@ -271,6 +427,36 @@ private class HangingConnection(
         if (cause != null) {
             // Cancellation mid-stream is the normal test teardown path.
         }
+    }
+
+    override fun close() = Unit
+}
+
+/** Network monitor with a settable kind, for cellular/network-change tests. */
+private class MutableKindNetworkMonitor(initial: DefaultNetworkKind) : NetworkMonitor {
+    @Volatile
+    var kind: DefaultNetworkKind = initial
+
+    private val changes = Channel<Unit>(Channel.UNLIMITED)
+
+    override fun changes(): Flow<Unit> = changes.receiveAsFlow()
+
+    override fun currentKind(): DefaultNetworkKind = kind
+
+    fun emit() {
+        changes.trySend(Unit)
+    }
+}
+
+/** A black-holed endpoint: sends hang and no challenge ever arrives. */
+private object NeverAnswerConnection : RelayConnection {
+
+    override suspend fun send(frame: PhoneFrame) {
+        awaitCancellation()
+    }
+
+    override fun deliveries(): Flow<PhoneDelivery> = flow {
+        awaitCancellation()
     }
 
     override fun close() = Unit

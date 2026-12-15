@@ -23,6 +23,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -41,6 +43,7 @@ import java.util.Locale
 fun TelemetryScreen(
     viewModel: AppViewModel,
     onHistory: () -> Unit,
+    onRelay: () -> Unit,
 ) {
     // Polling and ride recording live in the foreground service. Resuming the
     // screen only re-arms the service; leaving it must never stop a ride.
@@ -54,6 +57,7 @@ fun TelemetryScreen(
                 title = { Text("Live telemetry") },
                 actions = {
                     TextButton(onClick = onHistory) { Text("History") }
+                    TextButton(onClick = onRelay) { Text("Relay") }
                     TextButton(onClick = { viewModel.disconnect() }) { Text("Disconnect") }
                 },
             )
@@ -71,7 +75,9 @@ fun TelemetryScreen(
                 item {
                     SectionCard("Waiting") {
                         Text(
-                            "Waiting for the first sample…",
+                            "Waiting for scooter data… Live values appear here as " +
+                                "soon as the scooter reports; away from home, relay " +
+                                "sync keeps history up to date meanwhile.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -93,13 +99,30 @@ fun TelemetryScreen(
 @Composable
 private fun ConnectionCard(viewModel: AppViewModel) {
     val state = viewModel.scooterState
-    val (label, color) = when {
-        viewModel.isAutoConnecting -> "Connecting…" to MaterialTheme.colorScheme.tertiary
-        viewModel.lastPollFailed -> "Reconnecting…" to MaterialTheme.colorScheme.error
-        state?.telemetryStatus == "active" -> "Connected · streaming" to Color(0xFF1B8A5A)
-        state?.telemetryStatus == "vehicle_asleep" ->
-            "Connected · vehicle asleep" to Color(0xFFB26A00)
-        else -> "Connected · waiting for data" to MaterialTheme.colorScheme.tertiary
+    val syncStatus by viewModel.syncStatus.collectAsState()
+    // Pure presentation (SyncStatusPresentation): LAN-live keeps the historic
+    // labels; away from the scooter network the card follows relay sync
+    // ("Away · relay syncing" / "… reconnecting") with last-known values,
+    // instead of a scary LAN error.
+    val presentation = telemetryConnectionPresentation(
+        isLanConnected = viewModel.isConnected,
+        isAutoConnecting = viewModel.isAutoConnecting,
+        lastPollFailed = viewModel.lastPollFailed,
+        telemetryStatus = state?.telemetryStatus,
+        syncStatus = syncStatus,
+        hasConfiguredSession = viewModel.hasConfiguredSession,
+    )
+    val color = when (presentation.tone) {
+        TelemetryConnectionTone.SUCCESS -> Color(0xFF1B8A5A)
+        TelemetryConnectionTone.WARNING -> Color(0xFFB26A00)
+        TelemetryConnectionTone.INFO -> MaterialTheme.colorScheme.tertiary
+        TelemetryConnectionTone.ERROR -> MaterialTheme.colorScheme.error
+    }
+    val endpointText = when {
+        viewModel.activeHost.isNotBlank() ->
+            "${viewModel.activeHost}:${viewModel.activePort}"
+        syncStatus.transportLabel != null -> syncStatus.transportLabel!!
+        else -> ""
     }
     Card(Modifier.fillMaxWidth()) {
         Column(
@@ -111,11 +134,24 @@ private fun ConnectionCard(viewModel: AppViewModel) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                StatusPill(label, color)
+                StatusPill(presentation.label, color)
+                if (endpointText.isNotEmpty()) {
+                    Text(
+                        endpointText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            presentation.detail?.let { detail ->
                 Text(
-                    "${viewModel.activeHost}:${viewModel.activePort}",
+                    detail,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (presentation.tone == TelemetryConnectionTone.ERROR) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
             }
             Row(
@@ -130,7 +166,10 @@ private fun ConnectionCard(viewModel: AppViewModel) {
                     Text("$it frames/s", style = MaterialTheme.typography.bodySmall)
                 }
             }
-            if (viewModel.lastPollFailed) {
+            // The raw LAN error is shown only for the genuine error tone;
+            // while away, transient unreachability is explained by the
+            // away detail above instead of a terminal-looking message.
+            if (presentation.tone == TelemetryConnectionTone.ERROR) {
                 viewModel.connectionError?.let {
                     Text(
                         it,

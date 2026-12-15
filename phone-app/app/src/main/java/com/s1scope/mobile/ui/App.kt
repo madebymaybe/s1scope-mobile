@@ -42,18 +42,32 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
             requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    val backDestination = backTarget(screen, viewModel.isConnected)
+    val backDestination = backTarget(
+        screen,
+        viewModel.isConnected,
+        hasConfiguredSession = viewModel.hasConfiguredSession,
+        explicitlyDisconnected = viewModel.explicitlyDisconnected,
+    )
 
     // Connecting (including a successful startup auto-reconnect) enters the
-    // live screen; losing the connection returns to the form — unless a
-    // startup auto-reconnect is still in flight, which holds the optimistic
-    // telemetry landing until it succeeds or fails. See
-    // screenAfterConnectionChange.
-    LaunchedEffect(viewModel.isConnected, viewModel.isAutoConnecting) {
+    // live screen. Losing the LAN connection returns to the form only with
+    // no configured home session: a startup auto-reconnect in flight holds
+    // the optimistic telemetry landing, and a configured user who is away
+    // from the scooter network (cellular) stays on telemetry showing
+    // last-known values plus the relay-sync state. An explicit disconnect
+    // always returns to the form. See screenAfterConnectionChange.
+    LaunchedEffect(
+        viewModel.isConnected,
+        viewModel.isAutoConnecting,
+        viewModel.hasConfiguredSession,
+        viewModel.explicitlyDisconnected,
+    ) {
         screen = screenAfterConnectionChange(
             current = screen,
             isConnected = viewModel.isConnected,
             isAutoConnecting = viewModel.isAutoConnecting,
+            hasConfiguredSession = viewModel.hasConfiguredSession,
+            explicitlyDisconnected = viewModel.explicitlyDisconnected,
         )
     }
 
@@ -63,7 +77,12 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
     fun navigateBack() {
         if (screen == AppScreen.RIDE_DETAIL) viewModel.closeRideDetail()
         if (screen == AppScreen.SYNCED_DETAIL) viewModel.closeSyncedDetail()
-        screen = backTarget(screen, viewModel.isConnected) ?: return
+        screen = backTarget(
+            screen,
+            viewModel.isConnected,
+            hasConfiguredSession = viewModel.hasConfiguredSession,
+            explicitlyDisconnected = viewModel.explicitlyDisconnected,
+        ) ?: return
     }
 
     BackHandler(enabled = backDestination != null) { navigateBack() }
@@ -78,6 +97,7 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
         AppScreen.TELEMETRY -> TelemetryScreen(
             viewModel = viewModel,
             onHistory = { screen = AppScreen.HISTORY },
+            onRelay = { screen = AppScreen.RELAY },
         )
 
         AppScreen.HISTORY -> HistoryScreen(

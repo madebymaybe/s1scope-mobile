@@ -159,10 +159,15 @@ class RelayReconnectTest {
 }
 
 /** Network monitor whose changes the test emits on demand. */
-private class FakeNetworkMonitor : NetworkMonitor {
+private class FakeNetworkMonitor(initialKind: DefaultNetworkKind = DefaultNetworkKind.UNKNOWN) : NetworkMonitor {
     private val changes = Channel<Unit>(Channel.UNLIMITED)
 
+    @Volatile
+    var kind: DefaultNetworkKind = initialKind
+
     override fun changes(): Flow<Unit> = changes.receiveAsFlow()
+
+    override fun currentKind(): DefaultNetworkKind = kind
 
     fun emit() {
         changes.trySend(Unit)

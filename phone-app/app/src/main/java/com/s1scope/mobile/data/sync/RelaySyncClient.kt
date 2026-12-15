@@ -32,9 +32,20 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
 import kotlin.math.max
+
+/**
+ * A sync endpoint did not finish connect + hello + challenge + authentication
+ * within its pre-auth budget ([SyncEndpoint.preAuthTimeoutMs]). An [IOException]
+ * so [SyncErrors] classifies it transient (unreachable endpoint): the loop
+ * demotes the endpoint and falls back immediately when another candidate
+ * exists. Never carries endpoint secrets.
+ */
+class SyncPreAuthTimeoutException(message: String) : IOException(message)
 
 /**
  * Phone half of the sync pipeline: node -> scooter-local server or relay -> phone.
@@ -61,6 +72,13 @@ import kotlin.math.max
  *   backoff and reconnects immediately, so the endpoint never has to
  *   supersede a stale stream from this phone. Batches are processed one at a
  *   time and nothing payload-shaped (and never the API key) is logged.
+ * - Stay network-aware: on a cellular-only default network the local
+ *   candidate is omitted (unless live discovery proves reachability), a
+ *   network change to cellular closes a local session and reselects the
+ *   relay, pre-auth establishment has a per-endpoint timeout (short for
+ *   local, longer for relay), and a pre-auth demotion with a remaining
+ *   candidate falls back immediately with no backoff — backoff applies only
+ *   once no candidate remains.
  *
  * Both endpoints are untrusted for the authenticity of the data they route
  * (ADR-0004): this client only relies on them for transport, and acks are
@@ -86,6 +104,13 @@ class RelaySyncClient(
      * authenticated session (stickiness ends at disconnect).
      */
     private val discoveryUpdates: Flow<Unit> = emptyFlow(),
+    /**
+     * Pre-auth budgets per endpoint kind; defaults mirror
+     * [SyncEndpoint.preAuthTimeoutMs]. Injectable so tests can prove fast
+     * local demotion + fallback without waiting real seconds.
+     */
+    private val localPreAuthTimeoutMs: Long = SyncEndpoint.LOCAL_PRE_AUTH_TIMEOUT_MS,
+    private val relayPreAuthTimeoutMs: Long = SyncEndpoint.RELAY_PRE_AUTH_TIMEOUT_MS,
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
@@ -99,6 +124,32 @@ class RelaySyncClient(
     fun isRunning(): Boolean = job?.isActive == true
 
     /**
+     * Endpoint inputs with this client's network monitor applied: a monitor
+     * that knows the current kind (anything but [DefaultNetworkKind.UNKNOWN])
+     * is authoritative, so a switch to cellular excludes the local candidate
+     * on the very next selection even if the app-supplied inputs lag the
+     * monitor. [DefaultNetworkKind.UNKNOWN] keeps the supplied inputs as-is.
+     */
+    internal fun effectiveInputs(): SyncEndpointInputs {
+        val raw = endpointInputs()
+        val kind = runCatching { networkMonitor.currentKind() }
+            .getOrDefault(DefaultNetworkKind.UNKNOWN)
+        return if (kind == DefaultNetworkKind.UNKNOWN) raw else raw.copy(networkKind = kind)
+    }
+
+    /** Pre-auth budget for [endpoint] (null endpoint = the relay budget, the historic default). */
+    internal fun preAuthTimeoutMs(endpoint: SyncEndpoint?): Long = when (endpoint?.kind) {
+        SyncTransportKind.LOCAL_SCOOTER -> localPreAuthTimeoutMs
+        SyncTransportKind.RELAY, null -> relayPreAuthTimeoutMs
+    }
+
+    private fun preAuthTimeoutException(endpoint: SyncEndpoint?, timeoutMs: Long) =
+        SyncPreAuthTimeoutException(
+            "sync pre-authentication timed out after ${timeoutMs}ms " +
+                "(${endpoint?.kind?.label ?: "relay"} endpoint did not answer hello/challenge)",
+        )
+
+    /**
      * Launches the reconnect loop in its own supervisor subtree of [scope], so
      * a sync failure cannot cancel the LAN telemetry work.
      *
@@ -109,7 +160,7 @@ class RelaySyncClient(
             AppLog.d(TAG, "start ignored: already running")
             return false
         }
-        val inputs = endpointInputs()
+        val inputs = effectiveInputs()
         val candidates = SyncEndpointPolicy.candidates(inputs)
         if (candidates.isEmpty()) {
             AppLog.i(TAG, "start skipped: no local scooter or relay endpoint is configured")
@@ -196,7 +247,7 @@ class RelaySyncClient(
         var attempt = 0
         try {
             while (currentCoroutineContext().isActive) {
-                val inputs = endpointInputs()
+                val inputs = effectiveInputs()
                 if (SyncEndpointPolicy.candidates(inputs).isEmpty()) {
                     AppLog.i(TAG, "loop stopping: no sync endpoint is configured any more")
                     update {
@@ -264,6 +315,8 @@ class RelaySyncClient(
 
                 updateTransport(endpoint)
                 var escalateBackoff = false
+                var demotedPreAuth = false
+                var immediateFallback: SyncEndpoint? = null
                 when (val outcome = runAttempt(endpoint, networkChanges)) {
                     AttemptOutcome.NetworkChanged -> {
                         endpointSelector.onDisconnected(endpoint)
@@ -297,6 +350,7 @@ class RelaySyncClient(
                                 endpointSelector.onDisconnected(endpoint)
                             } else {
                                 endpointSelector.onPreAuthFailure(endpoint)
+                                demotedPreAuth = true
                             }
                             AppLog.i(TAG, "session ended cleanly; reconnecting")
                             attempt = 0
@@ -321,9 +375,10 @@ class RelaySyncClient(
                                 // Pre-auth failure, or a terminal rejection by
                                 // this endpoint: demote it for fallback.
                                 endpointSelector.onPreAuthFailure(endpoint)
+                                demotedPreAuth = true
                             }
                             if (classification.kind == SyncErrors.Kind.TERMINAL) {
-                                val fallback = endpointSelector.select(endpointInputs())
+                                val fallback = endpointSelector.select(effectiveInputs())
                                 if (fallback == null) {
                                     AppLog.w(TAG, "terminal sync error; stopping the loop")
                                     updateTransport(endpoint)
@@ -345,6 +400,7 @@ class RelaySyncClient(
                                     "endpoint rejected this phone; falling back to " +
                                         fallback.displayLabel(),
                                 )
+                                immediateFallback = fallback
                                 update {
                                     it.copy(
                                         connected = false,
@@ -366,6 +422,31 @@ class RelaySyncClient(
                                 escalateBackoff = true
                             }
                         }
+                    }
+                }
+                if (demotedPreAuth) {
+                    // This endpoint never authenticated (unreachable local
+                    // LAN address, timeout, rejection): try the next
+                    // candidate now instead of sleeping in backoff first.
+                    // Backoff below applies only when no candidate remains;
+                    // the all-unavailable branch above then resets the round.
+                    val fallback = immediateFallback ?: endpointSelector.select(effectiveInputs())
+                    if (fallback != null) {
+                        AppLog.i(
+                            TAG,
+                            "pre-auth failure demoted ${endpoint.displayLabel()}; " +
+                                "falling back immediately to ${fallback.displayLabel()} (no backoff)",
+                        )
+                        update {
+                            it.copy(
+                                connected = false,
+                                phase = SyncPhase.CONNECTING,
+                                lastError = null,
+                                nextRetryInMs = null,
+                                retryAtMillis = null,
+                            )
+                        }
+                        continue
                     }
                 }
                 val delayMs = retryDelayMillis(attempt)
@@ -435,19 +516,30 @@ class RelaySyncClient(
 
     /**
      * One connection attempt to [endpoint], raced against a default-network
-     * change. Discovery updates deliberately do not race the session: an
-     * authenticated endpoint stays sticky until it disconnects.
+     * change and the endpoint's pre-auth budget. Discovery updates
+     * deliberately do not race the session: an authenticated endpoint stays
+     * sticky until it disconnects.
+     *
+     * The pre-auth timer starts before `transportFactory`/`connect()`, so it
+     * covers dialling as well as the hello/challenge exchange inside
+     * [runSession] (which applies the same budget to its sender). On expiry
+     * the session is cancelled and joined, and the attempt ends as a
+     * transient [SyncPreAuthTimeoutException] failure, unauthenticated, so
+     * the loop demotes this endpoint and falls back immediately.
      *
      * On a network change the stream is cancelled and
      * [AttemptOutcome.NetworkChanged] is returned only after `join()` has
      * completed, which means the `use` blocks have already closed the
      * connection and the transport. The next stream therefore never overlaps
-     * this one, so the endpoint has no stale stream to supersede.
+     * this one, so the endpoint has no stale stream to supersede — and the
+     * next selection re-reads the network kind, so a switch to cellular
+     * reselects the relay instead of the local endpoint.
      */
     private suspend fun runAttempt(
         endpoint: SyncEndpoint,
         networkChanges: ReceiveChannel<Unit>,
     ): AttemptOutcome = coroutineScope {
+        val timeoutMs = preAuthTimeoutMs(endpoint).coerceAtLeast(1L)
         val authenticatedLatch = CompletableDeferred<Unit>()
         val session = async {
             try {
@@ -464,17 +556,71 @@ class RelaySyncClient(
                 Result.failure(error)
             }
         }
+        val preAuthTimer = async {
+            delay(timeoutMs)
+            Unit
+        }
         var ended: Result<Unit>? = null
-        val networkChanged = select<Boolean> {
+        // Phase 1: until authentication, the session races a network change
+        // and the pre-auth deadline.
+        val first = select<Int> {
             session.onAwait { result ->
                 ended = result
+                0
+            }
+            networkChanges.onReceive { 1 }
+            authenticatedLatch.onAwait { 2 }
+            preAuthTimer.onAwait { 3 }
+        }
+        when (first) {
+            0 -> {
+                preAuthTimer.cancel()
+                return@coroutineScope AttemptOutcome.Ended(
+                    ended?.exceptionOrNull(),
+                    authenticatedLatch.isCompleted,
+                )
+            }
+
+            1 -> {
+                preAuthTimer.cancel()
+                AppLog.i(TAG, "network changed; closing the stream before reconnecting")
+                session.cancel()
+                session.join()
+                return@coroutineScope AttemptOutcome.NetworkChanged
+            }
+
+            3 -> {
+                if (!authenticatedLatch.isCompleted) {
+                    AppLog.w(
+                        TAG,
+                        "pre-auth timed out after ${timeoutMs}ms " +
+                            "transport=${endpoint.displayLabel()}; demoting for fallback",
+                    )
+                    session.cancel()
+                    session.join()
+                    return@coroutineScope AttemptOutcome.Ended(
+                        preAuthTimeoutException(endpoint, timeoutMs),
+                        authenticated = false,
+                    )
+                }
+                // Authentication won the race at the deadline: fall through
+                // to the authenticated phase below.
+            }
+        }
+        // Phase 2: authenticated — the pre-auth timer no longer applies; the
+        // session races only a network change.
+        preAuthTimer.cancel()
+        var endedAfterAuth: Result<Unit>? = null
+        val networkChanged = select<Boolean> {
+            session.onAwait { result ->
+                endedAfterAuth = result
                 false
             }
             networkChanges.onReceive { true }
         }
         if (!networkChanged) {
             return@coroutineScope AttemptOutcome.Ended(
-                ended?.exceptionOrNull(),
+                endedAfterAuth?.exceptionOrNull(),
                 authenticatedLatch.isCompleted,
             )
         }
@@ -515,7 +661,10 @@ class RelaySyncClient(
      * can drive it against a fake in-process endpoint without the reconnect
      * loop. [endpoint], when given, is published to the status and marked
      * sticky in the selector once the session authenticates; the shared
-     * [store] watermark is used regardless of transport.
+     * [store] watermark is used regardless of transport. Establishing the
+     * session (hello send, challenge, authentication send) is bounded by the
+     * endpoint's pre-auth budget and fails with [SyncPreAuthTimeoutException]
+     * when the endpoint never answers.
      */
     internal suspend fun runSession(
         connection: RelayConnection,
@@ -535,31 +684,85 @@ class RelaySyncClient(
 
         update { it.copy(phase = SyncPhase.AUTHENTICATING, connected = false) }
 
+        // The pre-auth budget covers the whole establishment: the hello send
+        // (which can hang queued against an unreachable endpoint, not just
+        // the challenge wait), the challenge, and the authentication send.
+        // Sender and receiver report through deferreds instead of throwing
+        // into the scope, so a sender timeout deterministically aborts the
+        // session even when the delivery flow itself never emits or ends —
+        // and surfaces as a transient SyncPreAuthTimeoutException, not as a
+        // cancellation of the reconnect loop.
+        val timeoutMs = preAuthTimeoutMs(endpoint).coerceAtLeast(1L)
+        val senderResult = CompletableDeferred<Result<Unit>>()
         val sender = launch {
-            connection.send(helloFrame(phoneId))
-            withTimeout(AUTH_TIMEOUT_MS) { challenge.await() }
-            connection.send(authenticationFrame())
-            AppLog.i(TAG, "authenticated; syncing")
-            if (endpoint != null) endpointSelector.onAuthenticated(endpoint)
-            onAuthenticated()
-            update { it.copy(phase = SyncPhase.SYNCING, connected = true) }
+            try {
+                withTimeout(timeoutMs) {
+                    connection.send(helloFrame(phoneId))
+                    challenge.await()
+                    connection.send(authenticationFrame())
+                }
+                AppLog.i(TAG, "authenticated; syncing")
+                if (endpoint != null) endpointSelector.onAuthenticated(endpoint)
+                onAuthenticated()
+                update { it.copy(phase = SyncPhase.SYNCING, connected = true) }
+                senderResult.complete(Result.success(Unit))
+            } catch (timeout: TimeoutCancellationException) {
+                senderResult.complete(
+                    Result.failure(preAuthTimeoutException(endpoint, timeoutMs)),
+                )
+            } catch (cancelled: CancellationException) {
+                senderResult.completeExceptionally(cancelled)
+                throw cancelled
+            } catch (error: Exception) {
+                senderResult.complete(Result.failure(error))
+            }
+        }
+
+        val receiverResult = CompletableDeferred<Result<Unit>>()
+        val receiver = launch {
+            try {
+                connection.deliveries().collect { delivery ->
+                    when (delivery.deliveryCase) {
+                        PhoneDelivery.DeliveryCase.CHALLENGE -> challenge.complete(Unit)
+
+                        PhoneDelivery.DeliveryCase.BATCH ->
+                            handleBatch(delivery.batch, connection, acked)
+
+                        PhoneDelivery.DeliveryCase.GAP -> handleGap(delivery.gap)
+
+                        PhoneDelivery.DeliveryCase.DELIVERY_NOT_SET -> Unit
+                    }
+                }
+                receiverResult.complete(Result.success(Unit))
+            } catch (cancelled: CancellationException) {
+                receiverResult.completeExceptionally(cancelled)
+                throw cancelled
+            } catch (error: Exception) {
+                receiverResult.complete(Result.failure(error))
+            }
         }
 
         try {
-            connection.deliveries().collect { delivery ->
-                when (delivery.deliveryCase) {
-                    PhoneDelivery.DeliveryCase.CHALLENGE -> challenge.complete(Unit)
-
-                    PhoneDelivery.DeliveryCase.BATCH ->
-                        handleBatch(delivery.batch, connection, acked)
-
-                    PhoneDelivery.DeliveryCase.GAP -> handleGap(delivery.gap)
-
-                    PhoneDelivery.DeliveryCase.DELIVERY_NOT_SET -> Unit
+            val senderFinishedFirst = select<Boolean> {
+                senderResult.onAwait { true }
+                receiverResult.onAwait { false }
+            }
+            if (senderFinishedFirst) {
+                val senderError = senderResult.await().exceptionOrNull()
+                if (senderError != null) {
+                    receiver.cancel()
+                    throw senderError
                 }
+                // Authenticated: the stream now runs to its own end/error.
+                receiverResult.await().getOrThrow()
+            } else {
+                // The stream ended or failed before authentication finished.
+                sender.cancel()
+                receiverResult.await().getOrThrow()
             }
         } finally {
             sender.cancel()
+            receiver.cancel()
             AppLog.d(TAG, "delivery stream closed")
             update { it.copy(connected = false) }
         }
@@ -751,7 +954,12 @@ class RelaySyncClient(
          */
         private val DEV_CHALLENGE_RESPONSE = "dev-auth-placeholder".toByteArray()
 
-        private const val AUTH_TIMEOUT_MS = 30_000L
+        /**
+         * Relay pre-auth budget (30s, the historic single-endpoint value).
+         * The local endpoint uses the shorter
+         * [SyncEndpoint.LOCAL_PRE_AUTH_TIMEOUT_MS]; see [preAuthTimeoutMs].
+         */
+        const val AUTH_TIMEOUT_MS = SyncEndpoint.RELAY_PRE_AUTH_TIMEOUT_MS
 
         /** Never reconnect faster than this, even at jitter 0. */
         private const val MIN_RETRY_DELAY_MS = 1_000L

@@ -5,6 +5,7 @@ import com.s1scope.mobile.data.sync.SyncPhase
 import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncTransportKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -95,6 +96,127 @@ class SyncStatusPresentationTest {
             "Local scooter · 192.168.29.93:50052",
             syncStatusItems(status, nowMillis = 0).first { it.label == "Transport" }.value,
         )
+    }
+
+    // --- telemetry (home) connection card: home vs away --------------------
+
+    private fun telemetry(
+        isLanConnected: Boolean = true,
+        isAutoConnecting: Boolean = false,
+        lastPollFailed: Boolean = false,
+        telemetryStatus: String? = "active",
+        syncStatus: SyncStatus = SyncStatus(),
+        hasConfiguredSession: Boolean = true,
+    ) = telemetryConnectionPresentation(
+        isLanConnected = isLanConnected,
+        isAutoConnecting = isAutoConnecting,
+        lastPollFailed = lastPollFailed,
+        telemetryStatus = telemetryStatus,
+        syncStatus = syncStatus,
+        hasConfiguredSession = hasConfiguredSession,
+    )
+
+    private val relaySyncing = SyncStatus(
+        running = true,
+        connected = true,
+        phase = SyncPhase.SYNCING,
+        transportKind = SyncTransportKind.RELAY,
+        endpointHost = "95.135.166.158",
+        endpointPort = 50051,
+    )
+
+    @Test
+    fun `lan live and streaming shows connected streaming`() {
+        val card = telemetry()
+
+        assertEquals("Connected · streaming", card.label)
+        assertEquals(TelemetryConnectionTone.SUCCESS, card.tone)
+        assertNull(card.detail)
+    }
+
+    @Test
+    fun `away with the relay syncing shows away relay syncing`() {
+        val card = telemetry(
+            isLanConnected = false,
+            lastPollFailed = true,
+            telemetryStatus = null,
+            syncStatus = relaySyncing,
+        )
+
+        assertEquals("Away · relay syncing", card.label)
+        assertNotEquals(TelemetryConnectionTone.ERROR, card.tone)
+        assertTrue(card.detail!!.contains("last known"))
+    }
+
+    @Test
+    fun `away with the relay down shows away relay reconnecting, not an error`() {
+        val card = telemetry(
+            isLanConnected = false,
+            lastPollFailed = true,
+            telemetryStatus = null,
+            syncStatus = SyncStatus(
+                running = true,
+                phase = SyncPhase.BACKOFF,
+                reconnectReason = ReconnectReason.TRANSIENT_ERROR,
+                transportKind = SyncTransportKind.RELAY,
+                endpointHost = "95.135.166.158",
+                endpointPort = 50051,
+            ),
+        )
+
+        assertEquals("Away · relay reconnecting", card.label)
+        assertNotEquals(TelemetryConnectionTone.ERROR, card.tone)
+        assertTrue(card.detail!!.contains("Away from scooter"))
+    }
+
+    @Test
+    fun `away while the relay is first connecting shows a connecting state`() {
+        val card = telemetry(
+            isLanConnected = false,
+            telemetryStatus = null,
+            syncStatus = SyncStatus(
+                running = true,
+                phase = SyncPhase.AUTHENTICATING,
+                transportKind = SyncTransportKind.RELAY,
+                endpointHost = "95.135.166.158",
+                endpointPort = 50051,
+            ),
+        )
+
+        assertEquals("Away · connecting via relay…", card.label)
+        assertNotEquals(TelemetryConnectionTone.ERROR, card.tone)
+    }
+
+    @Test
+    fun `startup auto-connect in flight shows connecting`() {
+        val card = telemetry(isLanConnected = false, isAutoConnecting = true, telemetryStatus = null)
+
+        assertEquals("Connecting…", card.label)
+    }
+
+    @Test
+    fun `away with sync stopped shows away from scooter`() {
+        val card = telemetry(
+            isLanConnected = false,
+            telemetryStatus = null,
+            syncStatus = SyncStatus(running = false, phase = SyncPhase.DISABLED),
+        )
+
+        assertEquals("Away from scooter", card.label)
+        assertNotEquals(TelemetryConnectionTone.ERROR, card.tone)
+    }
+
+    @Test
+    fun `at-home poll failure without a configured away session stays an error`() {
+        val card = telemetry(
+            isLanConnected = true,
+            lastPollFailed = true,
+            syncStatus = SyncStatus(),
+            hasConfiguredSession = false,
+        )
+
+        assertEquals("Reconnecting…", card.label)
+        assertEquals(TelemetryConnectionTone.ERROR, card.tone)
     }
 
     @Test
