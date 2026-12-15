@@ -18,6 +18,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -27,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import kotlin.math.max
 
@@ -41,8 +45,11 @@ import kotlin.math.max
  *   contiguous stored watermark only after the store has committed.
  * - Record advisory `DeliveryGap`s for display. A gap never advances the
  *   watermark and is never treated as terminal loss.
- * - Reconnect with jittered exponential backoff. Batches are processed one at a
- *   time and nothing payload-shaped is retained or logged.
+ * - Reconnect with jittered exponential backoff. A default-network change
+ *   (Wi-Fi <-> mobile data) closes the current stream first, resets the
+ *   backoff and reconnects immediately, so the relay never has to supersede a
+ *   stale stream from this phone. Batches are processed one at a time and
+ *   nothing payload-shaped is retained or logged.
  *
  * The relay is untrusted for the authenticity of the data it routes
  * (ADR-0004): this client only relies on it for transport, and acks are
@@ -58,6 +65,7 @@ class RelaySyncClient(
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val clock: () -> Long = System::currentTimeMillis,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val networkMonitor: NetworkMonitor = NetworkMonitor.None,
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
@@ -105,16 +113,32 @@ class RelaySyncClient(
 
     // --- reconnect loop ---------------------------------------------------
 
-    private suspend fun runLoop() {
+    private suspend fun CoroutineScope.runLoop() {
         val existingGaps = runCatching { store.gapCount() }.getOrDefault(0)
         AppLog.i(TAG, "loop started existingGaps=$existingGaps")
         update {
             it.copy(
                 running = true,
+                connected = false,
                 phase = SyncPhase.CONNECTING,
                 lastError = null,
+                reconnectReason = null,
+                nextRetryInMs = null,
+                retryAtMillis = null,
                 gapCount = existingGaps,
             )
+        }
+        // Conflated: a burst of callbacks (for example onLost + onAvailable for
+        // one switch) collapses into a single "something changed".
+        val networkChanges = Channel<Unit>(Channel.CONFLATED)
+        val monitorJob = launch {
+            try {
+                networkMonitor.changes().collect { networkChanges.trySend(Unit) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                AppLog.w(TAG, "network monitor stopped: ${error.javaClass.simpleName}")
+            }
         }
         var attempt = 0
         try {
@@ -125,52 +149,176 @@ class RelaySyncClient(
                     update { it.copy(phase = SyncPhase.DISABLED, connected = false) }
                     return
                 }
-                try {
-                    AppLog.d(TAG, "connecting to ${cfg.host}:${cfg.port}")
-                    transportFactory(cfg).use { transport ->
-                        transport.connect().use { connection -> runSession(connection) }
+                var escalateBackoff = false
+                when (val outcome = runAttempt(cfg, networkChanges)) {
+                    AttemptOutcome.NetworkChanged -> {
+                        attempt = 0
+                        AppLog.i(TAG, "reconnecting immediately after network change")
+                        update {
+                            it.copy(
+                                connected = false,
+                                phase = SyncPhase.CONNECTING,
+                                lastError = null,
+                                reconnectReason = ReconnectReason.NETWORK_CHANGE,
+                                consecutiveFailures = 0,
+                                nextRetryInMs = null,
+                                retryAtMillis = null,
+                            )
+                        }
+                        continue
                     }
-                    // A stream that ended cleanly still reconnects, but does
-                    // not escalate the backoff.
-                    AppLog.i(TAG, "session ended cleanly; reconnecting")
-                    attempt = 0
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    AppLog.w(
-                        TAG,
-                        "session failed: ${describe(error)} " +
-                            "consecutive=${_status.value.consecutiveFailures + 1}",
-                    )
-                    update {
-                        it.copy(
-                            connected = false,
-                            lastError = describe(error),
-                            consecutiveFailures = it.consecutiveFailures + 1,
-                        )
+
+                    is AttemptOutcome.Ended -> {
+                        val error = outcome.error
+                        if (error == null) {
+                            // A stream that ended cleanly still reconnects, but
+                            // does not escalate the backoff.
+                            AppLog.i(TAG, "session ended cleanly; reconnecting")
+                            attempt = 0
+                            update {
+                                it.copy(
+                                    connected = false,
+                                    reconnectReason = ReconnectReason.STREAM_ENDED,
+                                )
+                            }
+                        } else {
+                            val classification = SyncErrors.classify(error)
+                            AppLog.w(
+                                TAG,
+                                "session failed: ${classification.detail} " +
+                                    "consecutive=${_status.value.consecutiveFailures + 1}",
+                            )
+                            if (classification.kind == SyncErrors.Kind.TERMINAL) {
+                                AppLog.w(TAG, "terminal relay error; stopping the loop")
+                                update {
+                                    it.copy(
+                                        connected = false,
+                                        phase = SyncPhase.ERROR,
+                                        lastError = classification.userMessage,
+                                        reconnectReason = null,
+                                        consecutiveFailures = it.consecutiveFailures + 1,
+                                        nextRetryInMs = null,
+                                        retryAtMillis = null,
+                                    )
+                                }
+                                return
+                            }
+                            update {
+                                it.copy(
+                                    connected = false,
+                                    lastError = null,
+                                    reconnectReason = reconnectReasonFor(classification),
+                                    consecutiveFailures = it.consecutiveFailures + 1,
+                                )
+                            }
+                            escalateBackoff = true
+                        }
                     }
                 }
-                val delayMs = retryDelayMillis(attempt++)
+                val delayMs = retryDelayMillis(attempt)
+                // Only a failure escalates; a clean end restarts from the floor.
+                attempt = if (escalateBackoff) attempt + 1 else 0
                 AppLog.d(TAG, "backoff ${delayMs}ms")
                 update {
                     it.copy(
                         connected = false,
                         phase = SyncPhase.BACKOFF,
                         nextRetryInMs = delayMs,
+                        retryAtMillis = clock() + delayMs,
                     )
                 }
-                sleeper(delayMs)
+                if (awaitBackoffOrNetworkChange(delayMs, networkChanges)) {
+                    attempt = 0
+                    AppLog.i(TAG, "network changed during backoff; retrying now")
+                    update {
+                        it.copy(
+                            phase = SyncPhase.CONNECTING,
+                            lastError = null,
+                            reconnectReason = ReconnectReason.NETWORK_CHANGE,
+                            nextRetryInMs = null,
+                            retryAtMillis = null,
+                        )
+                    }
+                }
             }
         } finally {
+            monitorJob.cancel()
+            networkChanges.close()
             AppLog.i(TAG, "loop stopped")
             update {
                 it.copy(
                     running = false,
                     connected = false,
-                    phase = SyncPhase.STOPPED,
+                    // A terminal error stays visible after the loop exits.
+                    phase = if (it.phase == SyncPhase.ERROR) SyncPhase.ERROR else SyncPhase.STOPPED,
+                    reconnectReason = null,
                     nextRetryInMs = null,
+                    retryAtMillis = null,
                 )
             }
+        }
+    }
+
+    /**
+     * One connection attempt, raced against a default-network change.
+     *
+     * On a change the stream is cancelled and [AttemptOutcome.NetworkChanged]
+     * is returned only after `join()` has completed, which means the `use`
+     * blocks have already closed the connection and the transport. The next
+     * stream therefore never overlaps this one, so the relay has no stale
+     * stream to supersede.
+     */
+    private suspend fun runAttempt(
+        cfg: RelaySyncConfig,
+        networkChanges: ReceiveChannel<Unit>,
+    ): AttemptOutcome = coroutineScope {
+        val session = async {
+            try {
+                Result.success(
+                    transportFactory(cfg).use { transport ->
+                        transport.connect().use { connection -> runSession(connection) }
+                    }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+        }
+        var ended: Result<Unit>? = null
+        val networkChanged = select<Boolean> {
+            session.onAwait { result ->
+                ended = result
+                false
+            }
+            networkChanges.onReceive { true }
+        }
+        if (!networkChanged) {
+            return@coroutineScope AttemptOutcome.Ended(ended?.exceptionOrNull())
+        }
+        AppLog.i(TAG, "network changed; closing the stream before reconnecting")
+        session.cancel()
+        session.join()
+        AttemptOutcome.NetworkChanged
+    }
+
+    /**
+     * Waits for the backoff delay or a network change, whichever comes first.
+     *
+     * @return true when a network change woke the wait.
+     */
+    private suspend fun awaitBackoffOrNetworkChange(
+        delayMs: Long,
+        networkChanges: ReceiveChannel<Unit>,
+    ): Boolean = coroutineScope {
+        val timer = launch { sleeper(delayMs) }
+        try {
+            select {
+                timer.onJoin { false }
+                networkChanges.onReceive { true }
+            }
+        } finally {
+            timer.cancel()
         }
     }
 
@@ -340,13 +488,25 @@ class RelaySyncClient(
     internal fun retryDelayMillis(attempt: Int): Long =
         max(backoff.delayMillis(attempt), MIN_RETRY_DELAY_MS)
 
+    private fun reconnectReasonFor(classification: SyncErrors.Classification): ReconnectReason =
+        when (classification.reason) {
+            SyncErrors.Reason.SUPERSEDED -> ReconnectReason.SUPERSEDED
+            SyncErrors.Reason.END_OF_STREAM -> ReconnectReason.STREAM_ENDED
+            else -> ReconnectReason.TRANSIENT_ERROR
+        }
+
     private fun update(transform: (SyncStatus) -> SyncStatus) {
         _status.update(transform)
     }
 
-    /** Error text only; never message or payload contents. */
-    private fun describe(error: Throwable): String =
-        (error.message ?: error.javaClass.simpleName).take(MAX_ERROR_LENGTH)
+    /** How one connection attempt ended. */
+    private sealed class AttemptOutcome {
+        /** The stream ended on its own; [error] is null for a clean end of stream. */
+        data class Ended(val error: Throwable?) : AttemptOutcome()
+
+        /** A default-network change cancelled the stream; reconnect immediately. */
+        object NetworkChanged : AttemptOutcome()
+    }
 
     companion object {
         /** Matches the relay's supported contract version (ProtocolVersions). */
@@ -362,7 +522,6 @@ class RelaySyncClient(
         private val DEV_CHALLENGE_RESPONSE = "dev-auth-placeholder".toByteArray()
 
         private const val AUTH_TIMEOUT_MS = 30_000L
-        private const val MAX_ERROR_LENGTH = 200
 
         /** Never reconnect faster than this, even at jitter 0. */
         private const val MIN_RETRY_DELAY_MS = 1_000L

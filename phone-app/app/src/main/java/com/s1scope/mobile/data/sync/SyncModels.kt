@@ -61,20 +61,31 @@ data class SyncedSummary(
     val latestWallClockMillis: Long,
 )
 
-enum class SyncPhase { DISABLED, CONNECTING, AUTHENTICATING, SYNCING, BACKOFF, STOPPED }
+/** [ERROR] is a terminal relay/config problem that retrying does not fix. */
+enum class SyncPhase { DISABLED, CONNECTING, AUTHENTICATING, SYNCING, BACKOFF, STOPPED, ERROR }
+
+/** Why the client is reconnecting; drives the friendly state on the relay screen. */
+enum class ReconnectReason { NETWORK_CHANGE, STREAM_ENDED, TRANSIENT_ERROR, SUPERSEDED }
 
 /**
  * Observable sync status. [lastThroughSequence] is the highest watermark this
  * phone has acknowledged in the current process; [gapCount] counts recorded
  * advisory gaps, not losses.
+ *
+ * [lastError] is a friendly, user-facing message for a terminal problem only.
+ * Transient reconnect states are described by [reconnectReason], and the
+ * technical detail of every failure goes to the log, never to this state.
  */
 data class SyncStatus(
     val running: Boolean = false,
     val connected: Boolean = false,
     val phase: SyncPhase = SyncPhase.DISABLED,
     val lastError: String? = null,
+    val reconnectReason: ReconnectReason? = null,
     val consecutiveFailures: Int = 0,
     val nextRetryInMs: Long? = null,
+    /** Wall-clock deadline of the next retry, for the UI countdown. */
+    val retryAtMillis: Long? = null,
     val batchesReceived: Long = 0,
     val recordsStored: Long = 0,
     val duplicates: Long = 0,

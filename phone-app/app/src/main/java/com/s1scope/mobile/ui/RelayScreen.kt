@@ -35,8 +35,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.s1scope.mobile.AppViewModel
-import com.s1scope.mobile.data.sync.SyncPhase
-import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncedSummary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -50,6 +48,18 @@ import kotlinx.coroutines.launch
 fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
     val status by viewModel.syncStatus.collectAsState()
     LaunchedEffect(Unit) { viewModel.loadSyncHistory() }
+
+    // Ticks only while a retry is scheduled so the countdown stays live.
+    val retryAt = status.retryAtMillis
+    var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(retryAt) {
+        if (retryAt == null) return@LaunchedEffect
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            if (nowMillis >= retryAt) break
+            delay(COUNTDOWN_TICK_MS)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -117,7 +127,18 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
             }
 
             SectionCard("Sync status") {
-                SignalList(statusItems(status))
+                syncBanner(status, nowMillis)?.let { banner ->
+                    Text(
+                        banner,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (status.connected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+                SignalList(syncStatusItems(status, nowMillis).map { it.label to it.value })
             }
 
             if (viewModel.syncedSummaries.isNotEmpty()) {
@@ -216,22 +237,5 @@ private fun PhoneIdRow(phoneId: String) {
     }
 }
 
-private fun statusItems(status: SyncStatus): List<Pair<String, String>> = buildList {
-    add(
-        "Connection" to when {
-            status.connected -> "Connected"
-            status.phase == SyncPhase.BACKOFF -> "Reconnecting"
-            status.running -> "Starting"
-            else -> "Stopped"
-        }
-    )
-    add("Phase" to status.phase.name.lowercase().replace('_', ' '))
-    add("Last sequence" to status.lastThroughSequence.toString())
-    add("Gap count" to status.gapCount.toString())
-    add("Records stored" to status.recordsStored.toString())
-    add("Duplicates skipped" to status.duplicates.toString())
-    add("Acks sent" to status.acksSent.toString())
-    add("Decode errors" to status.decodeErrors.toString())
-    status.nextRetryInMs?.let { add("Next retry" to "${it} ms") }
-    status.lastError?.let { add("Last error" to it) }
-}
+/** How often the retry countdown recomposes while a retry is scheduled. */
+private const val COUNTDOWN_TICK_MS = 250L

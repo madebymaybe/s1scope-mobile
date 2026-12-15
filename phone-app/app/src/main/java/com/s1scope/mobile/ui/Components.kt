@@ -62,7 +62,13 @@ fun SectionCard(
     }
 }
 
-/** Label/value rows with dividers; shows a hint when there is nothing yet. */
+/**
+ * Label/value rows with dividers; shows a hint when there is nothing yet.
+ *
+ * The label keeps a weighted share of the row so a long value can never
+ * squeeze it into one character per line; values long enough to need real
+ * wrapping get their own full-width line under the label.
+ */
 @Composable
 fun SignalList(items: List<Pair<String, String>>) {
     if (items.isEmpty()) {
@@ -77,23 +83,42 @@ fun SignalList(items: List<Pair<String, String>>) {
         if (index > 0) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                label,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                value,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.End,
-            )
+        if (value.length > STACKED_VALUE_CHARS) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(2f),
+                )
+            }
         }
     }
 }
+
+/** Above this length a value gets its own line instead of sharing the row. */
+private const val STACKED_VALUE_CHARS = 28

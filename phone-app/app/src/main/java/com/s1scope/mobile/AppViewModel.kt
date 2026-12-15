@@ -23,6 +23,7 @@ import com.s1scope.mobile.data.discovery.AndroidScooterDiscovery
 import com.s1scope.mobile.data.discovery.DiscoveredScooter
 import com.s1scope.mobile.data.discovery.DiscoveryState
 import com.s1scope.mobile.data.discovery.ScooterDiscovery
+import com.s1scope.mobile.data.sync.AndroidNetworkMonitor
 import com.s1scope.mobile.data.sync.RelaySyncClient
 import com.s1scope.mobile.data.sync.RelaySyncConfig
 import com.s1scope.mobile.data.sync.SyncGap
@@ -62,7 +63,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var relayConfig: RelaySyncConfig = RelaySyncConfig()
     private val syncRepository = SyncRepository(controller.database)
-    private val relayClient = RelaySyncClient(syncRepository, config = { relayConfig })
+    // A default-network change (Wi-Fi <-> mobile data) makes the client close the
+    // current stream before reconnecting instead of leaving a stale one open.
+    private val relayClient = RelaySyncClient(
+        syncRepository,
+        config = { relayConfig },
+        networkMonitor = AndroidNetworkMonitor(application),
+    )
     val syncStatus: StateFlow<SyncStatus> get() = relayClient.status
 
     // LAN discovery of the scooter's `_ola-telemetry._tcp` advert.
