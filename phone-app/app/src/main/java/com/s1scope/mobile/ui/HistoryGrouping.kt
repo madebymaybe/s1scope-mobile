@@ -3,10 +3,12 @@ package com.s1scope.mobile.ui
 import com.s1scope.mobile.data.RideSummary
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncedSummary
+import com.s1scope.mobile.data.sync.SyncedTimestamps
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 /** Rides that started on one calendar day, newest first. */
@@ -66,4 +68,56 @@ object HistoryGrouping {
                     .sortedWith(compareBy({ it.firstSequence }, { it.lastSequence })),
             )
         }
+
+    /**
+     * Latest wall clock of a synced summary that can be trusted, or null when
+     * the scooter clock was never set ([SyncedTimestamps]).
+     */
+    fun syncedLatest(
+        summary: SyncedSummary,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long? = summary.latestWallClockMillis
+        .takeIf { SyncedTimestamps.isPlausible(it, nowMs) }
+
+    /**
+     * Time between the oldest and newest *usable* record of a summary, or null
+     * for a single record, an unset clock or an inverted range. Filtering here
+     * keeps a `wall_ms = 0` row from turning the span into decades.
+     */
+    fun syncedSpan(
+        summary: SyncedSummary,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long? {
+        val earliest = summary.earliestWallClockMillis
+            .takeIf { SyncedTimestamps.isPlausible(it, nowMs) } ?: return null
+        val latest = syncedLatest(summary, nowMs) ?: return null
+        return (latest - earliest).takeIf { it > 0 }
+    }
+
+    /**
+     * Label for a synced ride group's start. A relay backlog can be days old,
+     * so the date is always part of the label and the recent days add a
+     * relative wording ("Today", "Yesterday", "2 days ago"): old data must not
+     * read like a live ride. A group without a usable timestamp says so
+     * instead of showing 1970.
+     */
+    fun syncedGroupTimeLabel(
+        startedAt: Long?,
+        today: LocalDate,
+        zone: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        if (startedAt == null) return "Time not recorded"
+        val dateTime = Instant.ofEpochMilli(startedAt).atZone(zone)
+        val date = dateTime.toLocalDate()
+        val time = dateTime.format(DateTimeFormatter.ofPattern("HH:mm", locale))
+        val daysAgo = ChronoUnit.DAYS.between(date, today)
+        return when {
+            daysAgo == 0L -> "Today, $time"
+            daysAgo == 1L -> "Yesterday, $time"
+            daysAgo in 2L..6L -> "$daysAgo days ago · " +
+                "${date.format(DateTimeFormatter.ofPattern("dd MMM", locale))}, $time"
+            else -> "${date.format(DateTimeFormatter.ofPattern("dd MMM yyyy", locale))}, $time"
+        }
+    }
 }

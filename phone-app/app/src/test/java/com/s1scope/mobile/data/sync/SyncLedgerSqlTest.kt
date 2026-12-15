@@ -42,8 +42,9 @@ class SyncLedgerSqlTest {
             ps.setNull(6, Types.REAL)
             ps.setNull(7, Types.REAL)
             ps.setNull(8, Types.REAL)
-            ps.setBytes(9, byteArrayOf(1, 2))
-            ps.setLong(10, 0)
+            ps.setNull(9, Types.REAL)
+            ps.setBytes(10, byteArrayOf(1, 2))
+            ps.setLong(11, 0)
             ps.executeUpdate() > 0
         }
 
@@ -54,6 +55,7 @@ class SyncLedgerSqlTest {
         speed: Double?,
         battery: Double?,
         voltage: Double?,
+        odometer: Double? = null,
     ) {
         db.prepareStatement(SyncSchema.SQL_INSERT_RECORD).use { ps ->
             ps.setString(1, scooterHex)
@@ -64,8 +66,9 @@ class SyncLedgerSqlTest {
             if (speed == null) ps.setNull(6, Types.REAL) else ps.setDouble(6, speed)
             if (battery == null) ps.setNull(7, Types.REAL) else ps.setDouble(7, battery)
             if (voltage == null) ps.setNull(8, Types.REAL) else ps.setDouble(8, voltage)
-            ps.setBytes(9, byteArrayOf(1, 2))
-            ps.setLong(10, 0)
+            if (odometer == null) ps.setNull(9, Types.REAL) else ps.setDouble(9, odometer)
+            ps.setBytes(10, byteArrayOf(1, 2))
+            ps.setLong(11, 0)
             ps.executeUpdate()
         }
     }
@@ -77,6 +80,21 @@ class SyncLedgerSqlTest {
             ps.setInt(3, limit)
             ps.executeQuery().use { rs ->
                 buildList { while (rs.next()) add(rs.getLong(1)) }
+            }
+        }
+
+    private fun odometerPage(scooterHex: String): List<Double?> =
+        db.prepareStatement(SyncSchema.SQL_SELECT_SYNCED_RECORDS_PAGE).use { ps ->
+            ps.setString(1, scooterHex)
+            ps.setLong(2, Long.MIN_VALUE)
+            ps.setInt(3, 100)
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        val odometer = rs.getDouble(6)
+                        add(if (rs.wasNull()) null else odometer)
+                    }
+                }
             }
         }
 
@@ -161,6 +179,17 @@ class SyncLedgerSqlTest {
         assertEquals(emptyList<Long>(), recordPage("aa", 3, 2))
         // Another scooter has its own sequence space.
         assertEquals(listOf(1L), recordPage("bb", Long.MIN_VALUE, 10))
+    }
+
+    @Test
+    fun `the odometer column round-trips through the page query`() {
+        insertSampleRecord("aa", 1, 1_000, speed = 10.0, battery = 80.0, voltage = 57.0, odometer = 1234.5)
+        insertSampleRecord("aa", 2, 2_000, speed = 10.0, battery = 79.0, voltage = 57.0)
+        insertSampleRecord("aa", 3, 3_000, speed = 10.0, battery = 78.0, voltage = 57.0, odometer = 1235.0)
+
+        // A record whose payload did not carry the odometer stays NULL, so the
+        // distance accumulator sees a dropout instead of a fake zero.
+        assertEquals(listOf(1234.5, null, 1235.0), odometerPage("aa"))
     }
 
     @Test

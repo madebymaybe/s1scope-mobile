@@ -4,6 +4,7 @@ import com.s1scope.mobile.data.RideSummary
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncedSummary
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
@@ -110,5 +111,51 @@ class HistoryGroupingTest {
         val entries = HistoryGrouping.syncedWithGaps(listOf(summary("aabb")), emptyList())
         assertEquals(1, entries.size)
         assertTrue(entries.single().gaps.isEmpty())
+    }
+
+    // --- synced backlog labels ------------------------------------------
+
+    private fun syncedSummary(earliest: Long, latest: Long) = SyncedSummary(
+        scooterIdHex = "aabb",
+        recordCount = 2,
+        firstSequence = 1,
+        lastSequence = 10,
+        earliestWallClockMillis = earliest,
+        latestWallClockMillis = latest,
+    )
+
+    @Test
+    fun `synced group labels always carry the date and mark recent days`() {
+        val today = LocalDate.of(2026, 12, 14)
+        fun label(daysAgo: Long): String = HistoryGrouping.syncedGroupTimeLabel(
+            startedAt = today.minusDays(daysAgo).atTime(9, 5).atZone(zone).toInstant().toEpochMilli(),
+            today = today,
+            zone = zone,
+            locale = Locale.ENGLISH,
+        )
+
+        assertEquals("Today, 09:05", label(0))
+        assertEquals("Yesterday, 09:05", label(1))
+        // The reported case: a backlog from two days ago is labelled as such.
+        assertEquals("2 days ago · 12 Dec, 09:05", label(2))
+        assertEquals("07 Dec 2026, 09:05", label(7))
+        assertEquals(
+            "Time not recorded",
+            HistoryGrouping.syncedGroupTimeLabel(null, today, zone, Locale.ENGLISH),
+        )
+    }
+
+    @Test
+    fun `synced span ignores an unset clock but keeps the latest valid time`() {
+        val now = at("2026-12-14", 12)
+        val valid = syncedSummary(earliest = at("2026-12-14", 10), latest = at("2026-12-14", 11))
+        assertEquals(3_600_000L, HistoryGrouping.syncedSpan(valid, now))
+
+        // A wall_ms = 0 row must not turn the span into decades.
+        val poisoned = syncedSummary(earliest = 0, latest = at("2026-12-14", 11))
+        assertNull(HistoryGrouping.syncedSpan(poisoned, now))
+        assertEquals(at("2026-12-14", 11), HistoryGrouping.syncedLatest(poisoned, now))
+
+        assertNull(HistoryGrouping.syncedLatest(syncedSummary(0, 0), now))
     }
 }

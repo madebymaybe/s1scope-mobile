@@ -8,9 +8,10 @@ import com.s1scope.mobile.data.RideSummaryStats
 /**
  * One stored relay record as the history detail shows it.
  *
- * The ledger keeps the flattened speed/battery/voltage next to the canonical
- * payload; there is no odometer column, which is why a synced summary can
- * never claim a distance.
+ * The ledger keeps the flattened speed/battery/voltage/odometer next to the
+ * canonical payload. [recordedAt] is the record's wall clock and may be 0 or
+ * absurd for records written before the scooter clock was set; see
+ * [SyncedTimestamps] for the rule that decides whether it is usable.
  */
 data class SyncedSample(
     val sequence: Long,
@@ -18,11 +19,12 @@ data class SyncedSample(
     val speedKmh: Double? = null,
     val batteryPercent: Double? = null,
     val packVoltage: Double? = null,
+    val odometerKm: Double? = null,
 ) {
     /**
-     * The shape [RideSummaryAccumulator] consumes. Odometer and motor current
-     * are not stored for relay records, so they stay null: distance and
-     * efficiency are then honestly unavailable instead of a fake zero.
+     * The shape [RideSummaryAccumulator] consumes. Motor current and vehicle
+     * state are not stored for relay records; the odometer is, when the node
+     * sampled it into the payload.
      */
     fun toRideSample(): RideSample = RideSample(
         recordedAt = recordedAt,
@@ -30,11 +32,42 @@ data class SyncedSample(
         batteryPercent = batteryPercent,
         packVoltage = packVoltage,
         motorCurrent = null,
-        odometerKm = null,
+        odometerKm = odometerKm,
         charging = null,
         vehicleState = null,
         faultCount = 0,
     )
+}
+
+/**
+ * Which wall-clock timestamps may be used for duration and grouping.
+ *
+ * A record's `wall_ms` is written by the node. Before the scooter clock has
+ * been set it is `0` (or a tiny uptime-based value), and a wrongly set clock
+ * can put it far in the future. Using such a value to span a ride is what made
+ * a synced duration read as decades.
+ *
+ * The rule: a timestamp is usable only when
+ *
+ * - it is at or after [MIN_PLAUSIBLE_WALL_MS] (2020-01-01T00:00:00Z), so a
+ *   never-set clock and pre-GPS epoch values are rejected, and
+ * - it is not more than [MAX_CLOCK_SKEW_MS] in the future of the phone's
+ *   clock, so a garbage far-future value cannot stretch a duration either.
+ *
+ * An unusable timestamp is not thrown away: the record still counts as a
+ * sample and its speed, battery, voltage and odometer are kept. It simply
+ * never extends a duration, never starts an idle split, and never feeds the
+ * distance accumulation (which needs a plausible elapsed time).
+ */
+object SyncedTimestamps {
+    /** 2020-01-01T00:00:00Z: safely after any unset-clock value. */
+    val MIN_PLAUSIBLE_WALL_MS: Long = 1_577_836_800_000L
+
+    /** Tolerated lead of the scooter clock over the phone clock. */
+    const val MAX_CLOCK_SKEW_MS: Long = 86_400_000L
+
+    fun isPlausible(wallMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean =
+        wallMs >= MIN_PLAUSIBLE_WALL_MS && wallMs <= nowMs + MAX_CLOCK_SKEW_MS
 }
 
 /**
@@ -52,6 +85,11 @@ data class SyncedSegmentationConfig(
     val movingSpeedKmh: Double = RideRecorderConfig().movingSpeedKmh,
     /** Samples kept per group for the collapsible list; the rest are summarised. */
     val maxPreviewSamples: Int = DEFAULT_MAX_PREVIEW_SAMPLES,
+    /**
+     * The phone's clock when the stream is read, used to reject far-future
+     * timestamps. Tests pass a fixed value so the rule is deterministic.
+     */
+    val nowMs: Long = System.currentTimeMillis(),
 ) {
     companion object {
         /**
@@ -70,13 +108,19 @@ data class SyncedSegmentationConfig(
  * detail uses, over every record in the group. [previewSamples] is capped by
  * [SyncedSegmentationConfig.maxPreviewSamples] so a long group does not keep
  * its whole stream in memory.
+ *
+ * [startedAt]/[endedAt] are the earliest/latest *usable* wall timestamps
+ * ([SyncedTimestamps]); both are null when no record of the group had one, and
+ * the UI then says the time was not recorded instead of showing 1970.
+ * [untimedSampleCount] is how many records were kept despite an unusable
+ * timestamp, so the summary can be honest about what it could not time.
  */
 data class SyncedRideGroup(
     val index: Int,
     val firstSequence: Long,
     val lastSequence: Long,
-    val startedAt: Long,
-    val endedAt: Long,
+    val startedAt: Long?,
+    val endedAt: Long?,
     val sampleCount: Int,
     val movingSampleCount: Int,
     val stats: RideSummaryStats,
@@ -84,6 +128,8 @@ data class SyncedRideGroup(
     val previewTruncated: Boolean,
     /** Advisory relay gaps crossed just before this group. */
     val precedingGaps: List<SyncGap> = emptyList(),
+    /** Records whose wall clock was unusable for duration and grouping. */
+    val untimedSampleCount: Int = 0,
 )
 
 /** Everything a finished segmentation produced. */
@@ -102,10 +148,19 @@ data class SyncedSegments(
  * - an advisory relay [SyncGap] lies between the previous and this sequence
  *   (the gap is shown as a marker on the new group),
  * - the sequence is not contiguous (`prev + 1`), even without a gap notice,
- * - the wall-clock distance is longer than [SyncedSegmentationConfig.idleTimeoutMs],
+ * - the wall-clock distance from the previous usable timestamp is longer than
+ *   [SyncedSegmentationConfig.idleTimeoutMs] in either direction (a gap, or a
+ *   clock that was set/corrected mid-stream: a backwards jump must not turn
+ *   into a multi-year span),
  * - motion resumes after at least [SyncedSegmentationConfig.idleTimeoutMs]
  *   without motion. This mirrors the local recorder: a ride lives while the
  *   scooter moves and ends after the same idle window.
+ *
+ * Only timestamps accepted by [SyncedTimestamps] take part in the time rules
+ * and in [SyncedRideGroup.startedAt]/[SyncedRideGroup.endedAt]: a record with an
+ * unset clock still counts as a sample but can neither open an idle split nor
+ * stretch a duration. Sequence holes are independent of the clock, so they
+ * always split.
  *
  * Memory is bounded: only the current group's accumulator and a capped sample
  * preview are retained, never the whole backlog.
@@ -124,11 +179,12 @@ class SyncedRideSegmenter(
     private var preview = mutableListOf<SyncedSample>()
     private var firstSequence = 0L
     private var lastSequence = 0L
-    private var startedAt = 0L
-    private var endedAt = 0L
+    private var startedAt: Long? = null
+    private var endedAt: Long? = null
     private var sampleCount = 0
     private var movingCount = 0
-    private var lastRecordedAt = 0L
+    private var untimedCount = 0
+    private var lastTimedAt: Long? = null
     private var lastMovingAt: Long? = null
 
     /** Feeds one record; records out of sequence order are the caller's bug. */
@@ -137,13 +193,21 @@ class SyncedRideSegmenter(
             collectGapsBefore(sample.sequence)
         } else {
             val crossed = crossedGaps(sample.sequence)
-            val timeGap = sample.recordedAt - lastRecordedAt
-            val motionRestart = isMoving(sample) &&
-                lastMovingAt?.let { sample.recordedAt - it >= config.idleTimeoutMs } == true
+            val at = timedAt(sample)
+            // A record without a usable clock cannot say how long the stream
+            // was idle, so it neither creates nor hides a time split. The next
+            // timed record compares against the last timed one.
+            val timeGap = if (at != null && lastTimedAt != null) at - lastTimedAt!! else null
+            // Either direction: a forward gap is an idle period, a backwards
+            // one is a clock correction (the span would otherwise be huge).
+            val clockJump = timeGap != null &&
+                (timeGap > config.idleTimeoutMs || timeGap < -config.idleTimeoutMs)
+            val motionRestart = at != null && isMoving(sample) &&
+                lastMovingAt?.let { at - it >= config.idleTimeoutMs } == true
             val sequenceHole = sample.sequence > lastSequence + 1
             if (crossed.isNotEmpty() ||
                 sequenceHole ||
-                timeGap > config.idleTimeoutMs ||
+                clockJump ||
                 motionRestart
             ) {
                 flush()
@@ -168,27 +232,38 @@ class SyncedRideSegmenter(
         preview = mutableListOf()
         firstSequence = sample.sequence
         lastSequence = sample.sequence
-        startedAt = sample.recordedAt
-        endedAt = sample.recordedAt
+        startedAt = null
+        endedAt = null
         sampleCount = 0
         movingCount = 0
-        lastRecordedAt = sample.recordedAt
-        lastMovingAt = if (isMoving(sample)) sample.recordedAt else null
+        untimedCount = 0
+        lastTimedAt = null
+        lastMovingAt = null
         append(sample)
     }
 
     private fun append(sample: SyncedSample) {
         val target = accumulator ?: return
-        target.add(sample.toRideSample())
+        val at = timedAt(sample)
+        target.add(
+            recordedAt = sample.recordedAt,
+            speedKmh = sample.speedKmh,
+            batteryPercent = sample.batteryPercent,
+            odometerKm = sample.odometerKm,
+            packVoltage = sample.packVoltage,
+            timed = at != null,
+        )
         sampleCount++
         lastSequence = sample.sequence
-        startedAt = minOf(startedAt, sample.recordedAt)
-        endedAt = maxOf(endedAt, sample.recordedAt)
-        lastRecordedAt = maxOf(lastRecordedAt, sample.recordedAt)
-        if (isMoving(sample)) {
-            movingCount++
-            lastMovingAt = maxOf(lastMovingAt ?: sample.recordedAt, sample.recordedAt)
+        if (at == null) {
+            untimedCount++
+        } else {
+            startedAt = minOf(startedAt ?: at, at)
+            endedAt = maxOf(endedAt ?: at, at)
+            lastTimedAt = maxOf(lastTimedAt ?: at, at)
+            if (isMoving(sample)) lastMovingAt = maxOf(lastMovingAt ?: at, at)
         }
+        if (isMoving(sample)) movingCount++
         if (preview.size < config.maxPreviewSamples) preview += sample
     }
 
@@ -206,6 +281,7 @@ class SyncedRideSegmenter(
             previewSamples = preview.toList(),
             previewTruncated = sampleCount > preview.size,
             precedingGaps = pendingGaps.toList(),
+            untimedSampleCount = untimedCount,
         )
         pendingGaps.clear()
         accumulator = null
@@ -238,6 +314,10 @@ class SyncedRideSegmenter(
 
     private fun isMoving(sample: SyncedSample): Boolean =
         sample.speedKmh != null && sample.speedKmh >= config.movingSpeedKmh
+
+    /** The record's wall clock when it is usable, else null (see [SyncedTimestamps]). */
+    private fun timedAt(sample: SyncedSample): Long? =
+        sample.recordedAt.takeIf { SyncedTimestamps.isPlausible(it, config.nowMs) }
 }
 
 /**

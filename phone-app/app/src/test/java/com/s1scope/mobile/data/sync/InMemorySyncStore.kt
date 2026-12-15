@@ -96,6 +96,7 @@ class InMemorySyncStore(
                     speedKmh = it.speedKmh,
                     batteryPercent = it.batteryPercent,
                     packVoltage = it.packVoltage,
+                    odometerKm = it.odometerKm,
                 )
             }
 

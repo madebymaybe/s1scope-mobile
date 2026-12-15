@@ -33,6 +33,7 @@ class EnvelopeDecoderTest {
                 SampleField(SampleFieldId.SPEED_KMH, FieldValue.F64(21.5)),
                 SampleField(SampleFieldId.BATTERY_PERCENT, FieldValue.F64(88.0)),
                 SampleField(SampleFieldId.PACK_VOLTAGE, FieldValue.F64(51.2)),
+                SampleField(SampleFieldId.ODOMETER_KM, FieldValue.F64(1234.5)),
                 SampleField(SampleFieldId.CHARGING, FieldValue.Bool(false)),
             ),
         ),
@@ -61,6 +62,8 @@ class EnvelopeDecoderTest {
         assertEquals(21.5, record.speedKmh!!, 0.0)
         assertEquals(88.0, record.batteryPercent!!, 0.0)
         assertEquals(51.2, record.packVoltage!!, 0.0)
+        // The odometer lives inside the payload; the ledger must persist it.
+        assertEquals(1234.5, record.odometerKm!!, 1e-9)
         assertTrue(record.scooterId.contentEquals(scooter.bytes))
 
         // The stored payload is the canonical record body and round-trips.
@@ -88,6 +91,25 @@ class EnvelopeDecoderTest {
         assertNull(decoded[0].speedKmh)
         assertNull(decoded[0].batteryPercent)
         assertNull(decoded[0].packVoltage)
+        assertNull(decoded[0].odometerKm)
+    }
+
+    @Test
+    fun `an integer-encoded odometer is decoded too`() {
+        val record = sample(1).let { original ->
+            TelemetryRecord(
+                kind = original.kind,
+                scooterId = original.scooterId,
+                sequence = original.sequence,
+                monotonicNanos = original.monotonicNanos,
+                wallClockMillis = original.wallClockMillis,
+                payload = RecordPayload.Sample(
+                    listOf(SampleField(SampleFieldId.ODOMETER_KM, FieldValue.I64(42))),
+                ),
+            )
+        }
+
+        assertEquals(42.0, EnvelopeDecoder.toSyncedRecord(record).odometerKm!!, 0.0)
     }
 
     @Test

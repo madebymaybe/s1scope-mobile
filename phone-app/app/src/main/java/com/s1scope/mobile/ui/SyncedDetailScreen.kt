@@ -31,6 +31,7 @@ import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.EfficiencyHint
 import com.s1scope.mobile.data.sync.SyncedRideGroup
 import com.s1scope.mobile.data.sync.SyncedSegmentationConfig
+import java.time.LocalDate
 
 /**
  * Detail of one scooter's synced backlog: the same record stream the relay
@@ -180,8 +181,9 @@ private fun SyncedDetailHeader(viewModel: AppViewModel) {
                 )
             }
             Text(
-                "Relay records store no odometer, so distance and efficiency show – " +
-                    "while speed, battery and voltage are summarised normally.",
+                "Distance, average speed and efficiency come from the odometer in the synced " +
+                    "payload. Records stored before this app version decoded it have none and " +
+                    "show –; their speed, battery and voltage are still summarised.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -203,12 +205,15 @@ private fun SyncedGroupCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    formatDateTime(group.startedAt),
+                    // A backlog can be days old: the date is always shown and
+                    // recent days add "2 days ago" so old data is not mistaken
+                    // for a live ride.
+                    HistoryGrouping.syncedGroupTimeLabel(group.startedAt, LocalDate.now()),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    formatDurationMs(stats.durationMs),
+                    if (group.startedAt == null) "–" else formatDurationMs(stats.durationMs),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -216,13 +221,22 @@ private fun SyncedGroupCard(
             Text(
                 "Sequences ${group.firstSequence}–${group.lastSequence} · " +
                     "${group.sampleCount} samples" +
+                    if (group.untimedSampleCount > 0) {
+                        " · ${group.untimedSampleCount} without time"
+                    } else {
+                        ""
+                    } +
                     if (group.movingSampleCount == 0) " · no motion" else "",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                SummaryMetric("Duration", formatDurationMs(stats.durationMs), Modifier.weight(1f))
+                SummaryMetric(
+                    "Duration",
+                    if (group.startedAt == null) "–" else formatDurationMs(stats.durationMs),
+                    Modifier.weight(1f),
+                )
                 SummaryMetric(
                     "Distance",
                     if (stats.distanceKm > 0.0) formatDistanceKm(stats.distanceKm) else "–",
@@ -261,7 +275,18 @@ private fun SyncedGroupCard(
                     else -> Unit
                 }
             } else {
-                HintText("No odometer in synced records: distance and efficiency unavailable.")
+                HintText(
+                    "No odometer travel in these records: distance, average speed and " +
+                        "efficiency unavailable.",
+                )
+            }
+
+            if (group.untimedSampleCount > 0) {
+                HintText(
+                    "${group.untimedSampleCount} records have no usable timestamp " +
+                        "(scooter clock not set); they are kept but do not count towards " +
+                        "the duration.",
+                )
             }
 
             SamplesToggle(

@@ -104,9 +104,13 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // Incremental migration: existing rides are kept. v2 adds the relay
-        // sync ledger, v3 the end reason of a ride.
+        // sync ledger, v3 the end reason of a ride, v4 the odometer column of
+        // the sync ledger.
         if (oldVersion < 2) createSyncTables(db)
         if (oldVersion < 3) db.execSQL("ALTER TABLE rides ADD COLUMN end_reason TEXT")
+        // A database created by the v2 block above already has the v4 schema,
+        // so only a ledger from v2/v3 needs the column added.
+        if (oldVersion in 2..3) db.execSQL(SyncSchema.MIGRATION_V4_ADD_ODOMETER_KM)
     }
 
     fun insertRide(host: String, startedAt: Long): Long =
@@ -313,6 +317,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                         putNullable("speed_kmh", record.speedKmh)
                         putNullable("battery_percent", record.batteryPercent)
                         putNullable("pack_voltage", record.packVoltage)
+                        putNullable("odometer_km", record.odometerKm)
                         put("payload", record.payload)
                         put("received_at", now)
                     },
@@ -445,6 +450,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                             speedKmh = cursor.doubleOrNull("speed_kmh"),
                             batteryPercent = cursor.doubleOrNull("battery_percent"),
                             packVoltage = cursor.doubleOrNull("pack_voltage"),
+                            odometerKm = cursor.doubleOrNull("odometer_km"),
                         )
                     )
                 }
@@ -481,7 +487,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
 
     private companion object {
         const val DATABASE_NAME = "s1scope_rides.db"
-        const val DATABASE_VERSION = 3
+        const val DATABASE_VERSION = 4
 
         /** Below this a session never moved. */
         const val MIN_RIDE_SPEED_KMH = 0.5

@@ -7,9 +7,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
 
 /** Pure JVM tests of synced-record mapping, segmentation and summarising. */
 class SyncedRideHistoryTest {
+
+    // Realistic wall clock: the plausibility rule rejects unset-clock values
+    // (0 or 1970), so the synthetic stream uses a real date and "now" is an
+    // hour after its start.
+    private val base = Instant.parse("2026-12-14T10:00:00Z").toEpochMilli()
+    private val now = base + 3_600_000L
+
+    private fun at(offset: Long): Long = base + offset
 
     private fun sample(
         sequence: Long,
@@ -17,12 +26,14 @@ class SyncedRideHistoryTest {
         speed: Double? = null,
         battery: Double? = null,
         voltage: Double? = null,
+        odometer: Double? = null,
     ) = SyncedSample(
         sequence = sequence,
         recordedAt = at,
         speedKmh = speed,
         batteryPercent = battery,
         packVoltage = voltage,
+        odometerKm = odometer,
     )
 
     private fun gap(first: Long, last: Long, reason: String = "relay_ttl_expired") =
@@ -37,7 +48,7 @@ class SyncedRideHistoryTest {
     private fun segment(
         samples: List<SyncedSample>,
         gaps: List<SyncGap> = emptyList(),
-        config: SyncedSegmentationConfig = SyncedSegmentationConfig(),
+        config: SyncedSegmentationConfig = SyncedSegmentationConfig(nowMs = now),
         packCapacityWh: Double? = null,
     ): SyncedSegments {
         val segmenter = SyncedRideSegmenter(config, packCapacityWh, gaps)
@@ -49,18 +60,41 @@ class SyncedRideHistoryTest {
 
     @Test
     fun `synced record maps to the accumulator sample shape`() {
-        val ride = sample(7, 1_000, speed = 12.5, battery = 80.0, voltage = 57.2).toRideSample()
+        val ride = sample(
+            7,
+            at(1_000),
+            speed = 12.5,
+            battery = 80.0,
+            voltage = 57.2,
+            odometer = 1234.5,
+        ).toRideSample()
 
-        assertEquals(1_000L, ride.recordedAt)
+        assertEquals(at(1_000), ride.recordedAt)
         assertEquals(12.5, ride.speedKmh!!, 0.0)
         assertEquals(80.0, ride.batteryPercent!!, 0.0)
         assertEquals(57.2, ride.packVoltage!!, 1e-9)
-        // Relay records carry no odometer, motor current or vehicle state.
-        assertNull(ride.odometerKm)
+        assertEquals(1234.5, ride.odometerKm!!, 1e-9)
+        // Relay records carry no motor current or vehicle state.
         assertNull(ride.motorCurrent)
         assertNull(ride.charging)
         assertNull(ride.vehicleState)
         assertEquals(0, ride.faultCount)
+    }
+
+    // --- timestamp rule --------------------------------------------------
+
+    @Test
+    fun `an unset or absurd clock is not usable`() {
+        assertFalse(SyncedTimestamps.isPlausible(0, now))
+        assertFalse(SyncedTimestamps.isPlausible(1_000, now)) // 1970
+        assertFalse(SyncedTimestamps.isPlausible(-5_000, now))
+        assertFalse(
+            "far future",
+            SyncedTimestamps.isPlausible(now + 365L * 24 * 3_600_000, now),
+        )
+        assertTrue(SyncedTimestamps.isPlausible(at(0), now))
+        // A scooter clock slightly ahead of the phone is tolerated.
+        assertTrue(SyncedTimestamps.isPlausible(now + 60_000, now))
     }
 
     // --- segmentation ----------------------------------------------------
@@ -75,16 +109,17 @@ class SyncedRideHistoryTest {
 
     @Test
     fun `a single record is one zero-length group`() {
-        val result = segment(listOf(sample(1, 5_000, speed = 9.0, battery = 77.0)))
+        val result = segment(listOf(sample(1, at(5_000), speed = 9.0, battery = 77.0)))
 
         assertEquals(1, result.groups.size)
         val group = result.groups.single()
         assertEquals(1L, group.firstSequence)
         assertEquals(1L, group.lastSequence)
-        assertEquals(5_000L, group.startedAt)
-        assertEquals(5_000L, group.endedAt)
+        assertEquals(at(5_000), group.startedAt)
+        assertEquals(at(5_000), group.endedAt)
         assertEquals(1, group.sampleCount)
         assertEquals(1, group.movingSampleCount)
+        assertEquals(0, group.untimedSampleCount)
         assertEquals(1, group.previewSamples.size)
         assertFalse(group.previewTruncated)
         assertEquals(0L, group.stats.durationMs)
@@ -97,9 +132,9 @@ class SyncedRideHistoryTest {
         val idle = SyncedSegmentationConfig().idleTimeoutMs
         val result = segment(
             listOf(
-                sample(1, 0, speed = 10.0),
-                sample(2, 10_000, speed = 10.0),
-                sample(3, 10_000 + idle + 1, speed = 10.0),
+                sample(1, at(0), speed = 10.0),
+                sample(2, at(10_000), speed = 10.0),
+                sample(3, at(10_000) + idle + 1, speed = 10.0),
             ),
         )
 
@@ -112,9 +147,9 @@ class SyncedRideHistoryTest {
     fun `a sequence hole breaks the group even without a gap notice`() {
         val result = segment(
             listOf(
-                sample(1, 0, speed = 10.0),
-                sample(2, 5_000, speed = 10.0),
-                sample(5, 10_000, speed = 10.0),
+                sample(1, at(0), speed = 10.0),
+                sample(2, at(5_000), speed = 10.0),
+                sample(5, at(10_000), speed = 10.0),
             ),
         )
 
@@ -123,13 +158,43 @@ class SyncedRideHistoryTest {
     }
 
     @Test
+    fun `a sequence hole splits even when the timestamps are unusable`() {
+        val result = segment(
+            listOf(
+                sample(1, 0, speed = 10.0),
+                sample(3, 0, speed = 10.0),
+            ),
+        )
+
+        assertEquals(2, result.groups.size)
+        assertNull(result.groups[0].startedAt)
+        assertEquals(1, result.groups[0].untimedSampleCount)
+    }
+
+    @Test
+    fun `a backwards clock jump splits instead of spanning years`() {
+        val result = segment(
+            listOf(
+                sample(1, at(600_000), speed = 10.0),
+                sample(2, at(0), speed = 10.0),
+                sample(3, at(30_000), speed = 10.0),
+            ),
+        )
+
+        assertEquals(2, result.groups.size)
+        assertEquals(at(600_000), result.groups[0].startedAt)
+        assertEquals(at(0), result.groups[1].startedAt)
+        assertEquals(30_000L, result.groups[1].stats.durationMs)
+    }
+
+    @Test
     fun `a relay gap breaks the group and becomes a marker on the next one`() {
         val relayGap = gap(3, 4)
         val result = segment(
             samples = listOf(
-                sample(1, 0, speed = 10.0),
-                sample(2, 5_000, speed = 10.0),
-                sample(5, 10_000, speed = 10.0),
+                sample(1, at(0), speed = 10.0),
+                sample(2, at(5_000), speed = 10.0),
+                sample(5, at(10_000), speed = 10.0),
             ),
             gaps = listOf(relayGap),
         )
@@ -145,13 +210,14 @@ class SyncedRideHistoryTest {
         // Frequent samples, so only the motion rule can split: moving, then
         // parked samples every 30 s, then moving again after the idle window.
         val samples = buildList {
-            add(sample(1, 0, speed = 10.0))
-            var at = 30_000L
-            while (at <= idle) {
-                add(sample(1 + at / 30_000, at, speed = 0.0))
-                at += 30_000
+            add(sample(1, at(0), speed = 10.0))
+            var offset = 30_000L
+            var sequence = 2L
+            while (offset <= idle) {
+                add(sample(sequence++, at(offset), speed = 0.0))
+                offset += 30_000
             }
-            add(sample(100, idle + 30_000, speed = 10.0))
+            add(sample(sequence, at(idle + 30_000), speed = 10.0))
         }
 
         val result = segment(samples)
@@ -166,7 +232,7 @@ class SyncedRideHistoryTest {
         val leading = gap(0, 0)
         val trailing = gap(10, 12)
         val result = segment(
-            samples = listOf(sample(1, 0, speed = 5.0), sample(2, 5_000, speed = 5.0)),
+            samples = listOf(sample(1, at(0), speed = 5.0), sample(2, at(5_000), speed = 5.0)),
             gaps = listOf(leading, trailing),
         )
 
@@ -174,14 +240,87 @@ class SyncedRideHistoryTest {
         assertEquals(listOf(trailing), result.trailingGaps)
     }
 
+    // --- invalid wall clocks --------------------------------------------
+
+    @Test
+    fun `a zero wall clock mixed with valid timestamps does not inflate the duration`() {
+        // The reported bug: one record written before the scooter clock was
+        // set made the group span from 1970 to today.
+        val result = segment(
+            listOf(
+                sample(1, 0, speed = 10.0, battery = 90.0),
+                sample(2, at(0), speed = 10.0, battery = 89.0),
+                sample(3, 0, speed = 10.0, battery = 88.0),
+                sample(4, at(60_000), speed = 10.0, battery = 87.0),
+            ),
+        )
+
+        val group = result.groups.single()
+        assertEquals(at(0), group.startedAt)
+        assertEquals(at(60_000), group.endedAt)
+        assertEquals("only the two valid timestamps span the duration", 60_000L, group.stats.durationMs)
+        assertEquals(2, group.untimedSampleCount)
+        // The untimed records are still samples: their battery is summarised.
+        assertEquals(4, group.sampleCount)
+        assertEquals(4, group.stats.sampleCount)
+        assertEquals(90.0, group.stats.batteryStartPercent!!, 0.0)
+        assertEquals(87.0, group.stats.batteryEndPercent!!, 0.0)
+    }
+
+    @Test
+    fun `a group with no usable timestamp reports no start instead of 1970`() {
+        val result = segment(listOf(sample(1, 0, speed = 4.0), sample(2, 2_000, speed = 5.0)))
+
+        val group = result.groups.single()
+        assertNull(group.startedAt)
+        assertNull(group.endedAt)
+        assertEquals(0L, group.stats.durationMs)
+        assertEquals(2, group.untimedSampleCount)
+        assertEquals(5.0, group.stats.maxSpeedKmh!!, 0.0)
+    }
+
+    @Test
+    fun `an absurd future timestamp is ignored for duration and grouping`() {
+        val farFuture = now + 365L * 24 * 3_600_000
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 10.0),
+                sample(2, farFuture, speed = 10.0),
+                sample(3, at(30_000), speed = 10.0),
+            ),
+        )
+
+        val group = result.groups.single()
+        assertEquals(at(0), group.startedAt)
+        assertEquals(at(30_000), group.endedAt)
+        assertEquals(30_000L, group.stats.durationMs)
+        assertEquals(1, group.untimedSampleCount)
+    }
+
+    @Test
+    fun `the idle split still works across an untimed record`() {
+        val idle = SyncedSegmentationConfig().idleTimeoutMs
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 10.0),
+                sample(2, 0, speed = 10.0),
+                sample(3, at(idle + 1), speed = 10.0),
+            ),
+        )
+
+        assertEquals(2, result.groups.size)
+        assertEquals(at(0), result.groups[0].startedAt)
+        assertEquals(at(idle + 1), result.groups[1].startedAt)
+    }
+
     // --- summary ---------------------------------------------------------
 
     @Test
     fun `group summary is the same accumulator computation as a local ride`() {
         val samples = listOf(
-            sample(1, 0, speed = 10.0, battery = 90.0, voltage = 58.0),
-            sample(2, 60_000, speed = 20.0, battery = 85.0, voltage = 57.0),
-            sample(3, 120_000, speed = 5.0, battery = 80.0, voltage = 56.0),
+            sample(1, at(0), speed = 10.0, battery = 90.0, voltage = 58.0),
+            sample(2, at(60_000), speed = 20.0, battery = 85.0, voltage = 57.0),
+            sample(3, at(120_000), speed = 5.0, battery = 80.0, voltage = 56.0),
         )
 
         val stats = segment(samples).groups.single().stats
@@ -195,7 +334,7 @@ class SyncedRideHistoryTest {
         assertEquals(10.0, stats.batteryDeltaPercent!!, 0.0)
         assertEquals(57.0, stats.averagePackVoltage!!, 1e-9)
         assertEquals(3, stats.sampleCount)
-        // No odometer in relay records: no distance, average speed or efficiency.
+        // No odometer in these records: no distance, average speed or efficiency.
         assertEquals(0.0, stats.distanceKm, 0.0)
         assertNull(stats.averageSpeedKmh)
         assertNull(stats.percentPerKm)
@@ -203,9 +342,28 @@ class SyncedRideHistoryTest {
     }
 
     @Test
+    fun `the odometer in the synced records yields distance, average speed and efficiency`() {
+        // One minute apart, 0.1 km of real travel each: 0.2 km in 2 minutes is
+        // 6 km/h on average, and 2% of battery over 0.2 km is 10 %/km.
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 20.0, battery = 90.0, odometer = 100.0),
+                sample(2, at(60_000), speed = 20.0, battery = 89.0, odometer = 100.1),
+                sample(3, at(120_000), speed = 20.0, battery = 88.0, odometer = 100.2),
+            ),
+        )
+
+        val stats = result.groups.single().stats
+        assertEquals(0.2, stats.distanceKm, 1e-9)
+        assertEquals(6.0, stats.averageSpeedKmh!!, 1e-9)
+        assertEquals(10.0, stats.percentPerKm!!, 1e-9)
+        assertEquals(EfficiencyHint.CAPACITY_NOT_SET, stats.efficiencyHint())
+    }
+
+    @Test
     fun `a configured capacity reaches the group summary`() {
         val stats = segment(
-            samples = listOf(sample(1, 0, speed = 10.0, battery = 90.0)),
+            samples = listOf(sample(1, at(0), speed = 10.0, battery = 90.0)),
             packCapacityWh = 1_000.0,
         ).groups.single().stats
 
@@ -216,10 +374,12 @@ class SyncedRideHistoryTest {
 
     @Test
     fun `the sample preview is capped while the summary covers every record`() {
-        val samples = (1..10).map { sample(it.toLong(), it * 1_000L, speed = 12.0, battery = 80.0) }
+        val samples = (1..10).map {
+            sample(it.toLong(), at(it * 1_000L), speed = 12.0, battery = 80.0)
+        }
         val group = segment(
             samples,
-            config = SyncedSegmentationConfig(maxPreviewSamples = 4),
+            config = SyncedSegmentationConfig(nowMs = now, maxPreviewSamples = 4),
         ).groups.single()
 
         assertEquals(10, group.sampleCount)
@@ -242,7 +402,7 @@ class SyncedRideHistoryTest {
 
     @Test
     fun `the next page cursor is the last sequence`() {
-        val page = listOf(sample(4, 0), sample(9, 1))
+        val page = listOf(sample(4, at(0)), sample(9, at(1)))
         assertEquals(9L, SyncedHistoryPaging.nextAfter(page))
         assertNull(SyncedHistoryPaging.nextAfter(emptyList()))
     }

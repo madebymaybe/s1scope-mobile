@@ -31,6 +31,7 @@ object SyncSchema {
             speed_kmh REAL,
             battery_percent REAL,
             pack_voltage REAL,
+            odometer_km REAL,
             payload BLOB NOT NULL,
             received_at INTEGER NOT NULL
         )
@@ -61,8 +62,18 @@ object SyncSchema {
     const val SQL_INSERT_RECORD =
         "INSERT OR IGNORE INTO $TABLE_RECORDS " +
             "($COL_SCOOTER_ID, $COL_SEQUENCE, kind, monotonic_ns, wall_ms, " +
-            "speed_kmh, battery_percent, pack_voltage, payload, received_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "speed_kmh, battery_percent, pack_voltage, odometer_km, payload, received_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+    /**
+     * Relay-ledger v4: the odometer is sampled inside the node payload, and
+     * without a column for it a synced ride could never show distance, average
+     * speed or efficiency. Existing rows keep their data and read NULL here
+     * (rendered as "-"), because the old payload is still intact but was not
+     * decoded for this field.
+     */
+    const val MIGRATION_V4_ADD_ODOMETER_KM =
+        "ALTER TABLE $TABLE_RECORDS ADD COLUMN odometer_km REAL"
 
     /** Streams stored sequences above a watermark in ascending order. */
     const val SQL_SEQUENCES_ABOVE =
@@ -103,7 +114,7 @@ object SyncSchema {
      * streamed instead of materialised at once.
      */
     const val SQL_SELECT_SYNCED_RECORDS_PAGE =
-        "SELECT $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, pack_voltage " +
+        "SELECT $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, pack_voltage, odometer_km " +
             "FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ? AND $COL_SEQUENCE > ? " +
             "ORDER BY $COL_SEQUENCE ASC LIMIT ?"
 }

@@ -46,7 +46,6 @@ import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
 import com.s1scope.mobile.data.RideSummaryStats
 import com.s1scope.mobile.data.sync.SyncGap
-import com.s1scope.mobile.data.sync.SyncedSummary
 import java.time.LocalDate
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -265,8 +264,12 @@ private fun SyncedCard(entry: SyncedHistoryEntry, onClick: () -> Unit) {
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                syncedSpan(summary)?.let { "$it · latest ${formatDateTime(summary.latestWallClockMillis)}" }
-                    ?: "Latest ${formatDateTime(summary.latestWallClockMillis)}",
+                listOfNotNull(
+                    HistoryGrouping.syncedSpan(summary)?.let { formatDurationMs(it) },
+                    HistoryGrouping.syncedLatest(summary)
+                        ?.let { "latest ${formatDateTime(it)}" }
+                        ?: "time not recorded",
+                ).joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -288,14 +291,6 @@ private fun SyncedCard(entry: SyncedHistoryEntry, onClick: () -> Unit) {
         }
     }
 }
-
-/** Time between the oldest and newest synced record, or null for a single one. */
-private fun syncedSpan(summary: SyncedSummary): String? =
-    if (summary.latestWallClockMillis > summary.earliestWallClockMillis) {
-        formatDuration(summary.earliestWallClockMillis, summary.latestWallClockMillis)
-    } else {
-        null
-    }
 
 @Composable
 internal fun GapMarker(gap: SyncGap) {

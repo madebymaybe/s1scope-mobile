@@ -6,6 +6,12 @@ package com.s1scope.mobile.data.sync
  * [payload] is the canonical record body ([com.olaha.protocol.RecordCodec.encodeBody])
  * so nothing is lost even when this app does not understand a field yet. The
  * flattened columns are convenience copies for the history UI.
+ *
+ * [odometerKm] is decoded from the node's sample payload
+ * ([com.olaha.protocol.SampleFieldId.ODOMETER_KM]); it is the input the ride
+ * distance, average speed and efficiency summaries need. It stays null for a
+ * record whose payload did not carry the odometer (delta encoding only sends
+ * changed fields) or for rows stored before the ledger had the column.
  */
 data class SyncedRecord(
     val scooterId: ByteArray,
@@ -17,6 +23,7 @@ data class SyncedRecord(
     val speedKmh: Double? = null,
     val batteryPercent: Double? = null,
     val packVoltage: Double? = null,
+    val odometerKm: Double? = null,
 )
 
 /** Contiguous, durably stored watermark for one scooter. */

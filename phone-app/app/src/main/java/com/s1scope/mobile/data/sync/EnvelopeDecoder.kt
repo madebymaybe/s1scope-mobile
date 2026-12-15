@@ -29,7 +29,17 @@ object EnvelopeDecoder {
     fun toSyncedRecord(record: TelemetryRecord): SyncedRecord {
         val fields = (record.payload as? RecordPayload.Sample)?.fields.orEmpty()
         fun value(id: Int): FieldValue? = fields.firstOrNull { it.id == id }?.value
-        fun f64(id: Int): Double? = (value(id) as? FieldValue.F64)?.value
+
+        /**
+         * A numeric field, whichever numeric wire type it used. The node
+         * normally sends F64 (SI doubles), but I64 is accepted so a future
+         * integer encoding of the same signal is not silently dropped.
+         */
+        fun number(id: Int): Double? = when (val field = value(id)) {
+            is FieldValue.F64 -> field.value
+            is FieldValue.I64 -> field.value.toDouble()
+            else -> null
+        }
 
         return SyncedRecord(
             scooterId = record.scooterId.bytes,
@@ -38,9 +48,12 @@ object EnvelopeDecoder {
             monotonicNanos = record.monotonicNanos,
             wallClockMillis = record.wallClockMillis,
             payload = RecordCodec.encodeBody(record),
-            speedKmh = f64(SampleFieldId.SPEED_KMH),
-            batteryPercent = f64(SampleFieldId.BATTERY_PERCENT),
-            packVoltage = f64(SampleFieldId.PACK_VOLTAGE),
+            speedKmh = number(SampleFieldId.SPEED_KMH),
+            batteryPercent = number(SampleFieldId.BATTERY_PERCENT),
+            packVoltage = number(SampleFieldId.PACK_VOLTAGE),
+            // The node samples this inside the payload; without it a synced
+            // ride can never show distance, average speed or efficiency.
+            odometerKm = number(SampleFieldId.ODOMETER_KM),
         )
     }
 }

@@ -145,16 +145,29 @@ class RideSummaryAccumulator(packCapacityWh: Double? = null) {
             sample.packVoltage,
         )
 
+    /**
+     * Adds one sample.
+     *
+     * [timed] is false when the timestamp cannot be trusted (a relay record
+     * written before the scooter clock was set). The sample still counts and
+     * its speed/battery/voltage are still summarised, but it does not extend
+     * the duration and does not feed the distance accumulator, because both
+     * need a trustworthy elapsed time. Callers that always have a real clock
+     * (the local recorder) keep the default.
+     */
     fun add(
         recordedAt: Long,
         speedKmh: Double?,
         batteryPercent: Double?,
         odometerKm: Double?,
         packVoltage: Double? = null,
+        timed: Boolean = true,
     ) {
         sampleCount++
-        firstAt = minOf(firstAt ?: recordedAt, recordedAt)
-        lastAt = maxOf(lastAt ?: recordedAt, recordedAt)
+        if (timed) {
+            firstAt = minOf(firstAt ?: recordedAt, recordedAt)
+            lastAt = maxOf(lastAt ?: recordedAt, recordedAt)
+        }
 
         val speed = speedKmh?.takeIf { it.isFinite() && it >= 0.0 }
         if (speed != null) maxSpeed = maxOf(maxSpeed ?: speed, speed)
@@ -173,7 +186,7 @@ class RideSummaryAccumulator(packCapacityWh: Double? = null) {
             voltageEnd = voltage
         }
 
-        distance.add(DistanceInput(recordedAt, speedKmh, odometerKm))
+        if (timed) distance.add(DistanceInput(recordedAt, speedKmh, odometerKm))
     }
 
     fun result(): RideSummaryStats {
