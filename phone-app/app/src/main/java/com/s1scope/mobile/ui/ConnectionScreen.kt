@@ -210,30 +210,26 @@ fun ConnectionScreen(
                     )
                     OutlinedTextField(
                         value = viewModel.packCapacityWhInput,
-                        onValueChange = { value ->
-                            viewModel.packCapacityWhInput = value
-                                .filter { it.isDigit() || it == '.' || it == ',' }
-                                .take(8)
-                        },
+                        onValueChange = viewModel::onPackCapacityInputChange,
                         label = { Text("Scooter battery capacity (Wh)") },
                         placeholder = { Text("e.g. 1170") },
                         singleLine = true,
+                        isError = viewModel.packCapacityError != null,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        supportingText = {
+                            val error = viewModel.packCapacityError
+                            val saved = viewModel.packCapacityMessage
+                            when {
+                                error != null -> Text(error)
+                                saved != null -> Text(saved)
+                                else -> Text(
+                                    "Used to show Wh/km next to %/km in ride summaries. " +
+                                        "Leave it empty if you do not know the pack capacity.",
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Text(
-                        "Used to show Wh/km next to %/km in ride summaries. Leave it empty " +
-                            "if you do not know the pack capacity.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    viewModel.packCapacityError?.let { message ->
-                        Text(
-                            message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
                     Button(
                         onClick = viewModel::savePackCapacityWh,
                         modifier = Modifier.fillMaxWidth(),

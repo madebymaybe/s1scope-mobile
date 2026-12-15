@@ -215,7 +215,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
      */
     private fun queryRideStats(packCapacityWh: Double?): Map<Long, RideSummaryStats> {
         val sql = """
-            SELECT ride_id, recorded_at, speed_kmh, battery_percent, odometer_km
+            SELECT ride_id, recorded_at, speed_kmh, battery_percent, odometer_km, pack_voltage
             FROM ride_samples
             ORDER BY ride_id, recorded_at
         """.trimIndent()
@@ -226,6 +226,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             val speedCol = cursor.getColumnIndexOrThrow("speed_kmh")
             val batteryCol = cursor.getColumnIndexOrThrow("battery_percent")
             val odoCol = cursor.getColumnIndexOrThrow("odometer_km")
+            val voltageCol = cursor.getColumnIndexOrThrow("pack_voltage")
             while (cursor.moveToNext()) {
                 val rideId = cursor.getLong(rideCol)
                 accumulators.getOrPut(rideId) { RideSummaryAccumulator(packCapacityWh) }.add(
@@ -234,6 +235,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                     batteryPercent =
                         if (cursor.isNull(batteryCol)) null else cursor.getDouble(batteryCol),
                     odometerKm = if (cursor.isNull(odoCol)) null else cursor.getDouble(odoCol),
+                    packVoltage =
+                        if (cursor.isNull(voltageCol)) null else cursor.getDouble(voltageCol),
                 )
             }
         }

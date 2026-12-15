@@ -10,6 +10,8 @@ import androidx.lifecycle.viewModelScope
 import com.s1scope.mobile.data.ApiResult
 import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
+import com.s1scope.mobile.data.PackCapacityResult
+import com.s1scope.mobile.data.PackCapacityRules
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
 import com.s1scope.mobile.data.RideSummaryStats
@@ -121,7 +123,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var packCapacityWh by mutableStateOf<Double?>(null)
         private set
     var packCapacityWhInput by mutableStateOf("")
+        private set
     var packCapacityError by mutableStateOf<String?>(null)
+        private set
+
+    /** Inline confirmation after a save/clear; cleared as soon as the field changes. */
+    var packCapacityMessage by mutableStateOf<String?>(null)
+        private set
 
     // Relay sync form and history.
     var relayHostInput by mutableStateOf("")
@@ -145,9 +153,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         apiKeyInput = saved.apiKey
 
         packCapacityWh = settingsStore.packCapacityWh()
-        packCapacityWhInput = packCapacityWh
-            ?.let { java.math.BigDecimal.valueOf(it).stripTrailingZeros().toPlainString() }
-            ?: ""
+        packCapacityWhInput = packCapacityWh?.let(PackCapacityRules::format) ?: ""
 
         val relay = settingsStore.loadRelay()
         relayConfig = relay
@@ -391,26 +397,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         controller.stopRide("stopped by user")
     }
 
+    /** Filters the capacity field and drops stale feedback as soon as it changes. */
+    fun onPackCapacityInputChange(raw: String) {
+        packCapacityWhInput = raw
+            .filter { it.isDigit() || it == '.' || it == ',' }
+            .take(MAX_PACK_CAPACITY_INPUT)
+        packCapacityError = null
+        packCapacityMessage = null
+    }
+
     /**
      * Validates and persists the pack capacity used for Wh/km. An empty field
      * clears it (only %/km is shown then); anything that is not a positive
-     * number is rejected instead of being silently dropped.
+     * number is rejected inline. The stored value is reflected back into the
+     * field in normalised form and a confirmation is shown, so a save always
+     * has visible feedback.
      */
     fun savePackCapacityWh() {
-        val text = packCapacityWhInput.trim().replace(',', '.')
-        val value = if (text.isEmpty()) {
-            null
-        } else {
-            val parsed = text.toDoubleOrNull()
-            if (parsed == null || !parsed.isFinite() || parsed <= 0.0) {
-                packCapacityError = "Enter a positive capacity in Wh, or leave it empty."
+        val value = when (val parsed = PackCapacityRules.parse(packCapacityWhInput)) {
+            is PackCapacityResult.Invalid -> {
+                packCapacityError = parsed.message
+                packCapacityMessage = null
                 return
             }
-            parsed
+            PackCapacityResult.Cleared -> null
+            is PackCapacityResult.Saved -> parsed.wh
         }
         packCapacityError = null
         packCapacityWh = value
+        // Reflect exactly what was stored: "540,5 " becomes "540.5".
+        packCapacityWhInput = value?.let(PackCapacityRules::format) ?: ""
         settingsStore.savePackCapacityWh(value)
+        packCapacityMessage = if (value == null) {
+            "Capacity cleared; summaries show %/km only."
+        } else {
+            "Saved ${PackCapacityRules.format(value)} Wh."
+        }
         // Efficiency figures change with the capacity: refresh both views.
         selectedRideStats = selectedRideStats?.let {
             RideSummaryStats.compute(selectedRideSamples, value)
@@ -494,5 +516,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val TAG_CONNECT = "Connection"
+
+        /** Enough for five digits and two decimals, e.g. "1170.25". */
+        const val MAX_PACK_CAPACITY_INPUT = 8
     }
 }

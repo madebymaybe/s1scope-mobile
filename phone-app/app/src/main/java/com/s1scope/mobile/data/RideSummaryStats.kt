@@ -24,6 +24,12 @@ package com.s1scope.mobile.data
  * @property whPerKm watt-hours per kilometre; only when a pack capacity is
  *   configured, because the BMS does not report a reliable capacity.
  * @property packCapacityWh the capacity used for [whPerKm], or null when unset.
+ * @property averagePackVoltage mean of the valid pack voltage readings.
+ * @property packVoltageStart first valid pack voltage.
+ * @property packVoltageEnd last valid pack voltage.
+ * @property packVoltageDrop start minus end: positive means the pack sagged
+ *   during the ride. Unlike efficiency this needs no capacity, so even a
+ *   short ride has something to show.
  */
 data class RideSummaryStats(
     val durationMs: Long = 0L,
@@ -37,7 +43,30 @@ data class RideSummaryStats(
     val percentPerKm: Double? = null,
     val whPerKm: Double? = null,
     val packCapacityWh: Double? = null,
+    val averagePackVoltage: Double? = null,
+    val packVoltageStart: Double? = null,
+    val packVoltageEnd: Double? = null,
+    val packVoltageDrop: Double? = null,
 ) {
+    /**
+     * Why efficiency is missing, or what is still needed to show Wh/km.
+     *
+     * Null means the efficiency line is complete (or at least as complete as
+     * the inputs allow). %/km never depends on the pack capacity, so a missing
+     * capacity is only reported once %/km is computable.
+     */
+    fun efficiencyHint(): EfficiencyHint? = when {
+        percentPerKm != null && packCapacityWh == null -> EfficiencyHint.CAPACITY_NOT_SET
+        percentPerKm != null -> null
+        batteryStartPercent == null || batteryEndPercent == null ->
+            EfficiencyHint.BATTERY_NOT_REPORTED
+        distanceKm <= 0.0 -> EfficiencyHint.NO_DISTANCE
+        batteryDeltaPercent == null -> EfficiencyHint.BATTERY_NOT_REPORTED
+        batteryDeltaPercent == 0.0 -> EfficiencyHint.BATTERY_UNCHANGED
+        batteryDeltaPercent < 0.0 -> EfficiencyHint.BATTERY_CHARGED
+        else -> EfficiencyHint.NO_DISTANCE
+    }
+
     companion object {
         /** Accepts only a real state-of-charge reading. */
         fun validBatteryPercent(value: Double?): Double? =
@@ -45,6 +74,10 @@ data class RideSummaryStats(
 
         /** Accepts only a plausible pack capacity for the Wh/km conversion. */
         fun validPackCapacityWh(value: Double?): Double? =
+            value?.takeIf { it.isFinite() && it > 0.0 }
+
+        /** Accepts only a physically meaningful pack voltage reading. */
+        fun validPackVoltage(value: Double?): Double? =
             value?.takeIf { it.isFinite() && it > 0.0 }
 
         fun compute(samples: List<RideSample>, packCapacityWh: Double? = null): RideSummaryStats {
@@ -57,6 +90,27 @@ data class RideSummaryStats(
         const val MAX_BATTERY_PERCENT = 100.0
         const val MILLIS_PER_HOUR = 3_600_000.0
     }
+}
+
+/**
+ * The state of the efficiency line: either a complete value or the reason it
+ * is missing. Kept in the data layer so the UI only maps it to wording.
+ */
+enum class EfficiencyHint {
+    /** No battery percentage was reported during the ride. */
+    BATTERY_NOT_REPORTED,
+
+    /** The ride covered no real distance, so %/km would divide by zero. */
+    NO_DISTANCE,
+
+    /** The battery reading did not move; no consumption can be derived. */
+    BATTERY_UNCHANGED,
+
+    /** The pack charged during the ride, so there is no consumption figure. */
+    BATTERY_CHARGED,
+
+    /** %/km is known but Wh/km needs the pack capacity from the settings. */
+    CAPACITY_NOT_SET,
 }
 
 /**
@@ -77,15 +131,26 @@ class RideSummaryAccumulator(packCapacityWh: Double? = null) {
     private var maxSpeed: Double? = null
     private var batteryStart: Double? = null
     private var batteryEnd: Double? = null
+    private var voltageSum = 0.0
+    private var voltageCount = 0
+    private var voltageStart: Double? = null
+    private var voltageEnd: Double? = null
 
     fun add(sample: RideSample) =
-        add(sample.recordedAt, sample.speedKmh, sample.batteryPercent, sample.odometerKm)
+        add(
+            sample.recordedAt,
+            sample.speedKmh,
+            sample.batteryPercent,
+            sample.odometerKm,
+            sample.packVoltage,
+        )
 
     fun add(
         recordedAt: Long,
         speedKmh: Double?,
         batteryPercent: Double?,
         odometerKm: Double?,
+        packVoltage: Double? = null,
     ) {
         sampleCount++
         firstAt = minOf(firstAt ?: recordedAt, recordedAt)
@@ -98,6 +163,14 @@ class RideSummaryAccumulator(packCapacityWh: Double? = null) {
         if (battery != null) {
             if (batteryStart == null) batteryStart = battery
             batteryEnd = battery
+        }
+
+        val voltage = RideSummaryStats.validPackVoltage(packVoltage)
+        if (voltage != null) {
+            voltageSum += voltage
+            voltageCount++
+            if (voltageStart == null) voltageStart = voltage
+            voltageEnd = voltage
         }
 
         distance.add(DistanceInput(recordedAt, speedKmh, odometerKm))
@@ -132,6 +205,14 @@ class RideSummaryAccumulator(packCapacityWh: Double? = null) {
         } else {
             null
         }
+        val voltageStart = voltageStart
+        val voltageEnd = voltageEnd
+        val averagePackVoltage = if (voltageCount > 0) voltageSum / voltageCount else null
+        val packVoltageDrop = if (voltageStart != null && voltageEnd != null) {
+            voltageStart - voltageEnd
+        } else {
+            null
+        }
 
         return RideSummaryStats(
             durationMs = durationMs,
@@ -145,6 +226,10 @@ class RideSummaryAccumulator(packCapacityWh: Double? = null) {
             percentPerKm = percentPerKm,
             whPerKm = whPerKm,
             packCapacityWh = packCapacityWh,
+            averagePackVoltage = averagePackVoltage,
+            packVoltageStart = voltageStart,
+            packVoltageEnd = voltageEnd,
+            packVoltageDrop = packVoltageDrop,
         )
     }
 }

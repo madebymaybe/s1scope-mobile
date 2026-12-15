@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.data.EfficiencyHint
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
 import com.s1scope.mobile.data.RideSummaryStats
@@ -315,8 +316,36 @@ private fun formatEfficiency(stats: RideSummaryStats?): String {
         stats.percentPerKm?.let { add("%.2f %%/km".format(it)) }
         stats.whPerKm?.let { add("%.1f Wh/km".format(it)) }
     }
-    return if (parts.isEmpty()) "–" else parts.joinToString(" · ")
+    if (parts.isNotEmpty()) return parts.joinToString(" · ")
+    // No bare "-": say why efficiency cannot be derived from this ride.
+    return when (stats.efficiencyHint()) {
+        EfficiencyHint.BATTERY_NOT_REPORTED -> "Battery level not reported"
+        EfficiencyHint.NO_DISTANCE -> "Distance too short for efficiency"
+        EfficiencyHint.BATTERY_UNCHANGED -> "Battery unchanged during ride"
+        EfficiencyHint.BATTERY_CHARGED -> "Battery charged during ride"
+        // Capacity only affects Wh/km, and %/km would already be shown above.
+        EfficiencyHint.CAPACITY_NOT_SET, null -> "–"
+    }
 }
+
+/** "avg 57.8 V · 58.2 → 56.1 V · drop 2.1 V"; voltage needs no capacity. */
+private fun formatPackVoltage(stats: RideSummaryStats, average: Double): String {
+    val parts = buildList {
+        add("avg %.1f V".format(average))
+        val start = stats.packVoltageStart
+        val end = stats.packVoltageEnd
+        if (start != null && end != null && start != end) {
+            add("%.1f → %.1f V".format(start, end))
+        }
+        stats.packVoltageDrop?.takeIf { it > VOLTAGE_DROP_EPS }?.let {
+            add("drop %.1f V".format(it))
+        }
+    }
+    return parts.joinToString(" · ")
+}
+
+/** Below this a start/end difference is just measurement noise. */
+private const val VOLTAGE_DROP_EPS = 0.05
 
 /** "82% → 64% (-18%)"; the signed part is the net change, so a charge is "+". */
 private fun formatBattery(stats: RideSummaryStats?): String? {
@@ -460,12 +489,21 @@ private fun RideSummaryCard(ride: RideSummary, stats: RideSummaryStats?) {
                 }
                 SummaryMetric("Battery", formatBattery(stats) ?: "–")
                 SummaryMetric("Efficiency", formatEfficiency(stats))
-                if (stats.percentPerKm != null && stats.packCapacityWh == null) {
-                    Text(
+                stats.averagePackVoltage?.let { average ->
+                    SummaryMetric("Pack voltage", formatPackVoltage(stats, average))
+                }
+                when (stats.efficiencyHint()) {
+                    EfficiencyHint.CAPACITY_NOT_SET -> Text(
                         "Set battery capacity for Wh/km (Connect → Ride efficiency).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    EfficiencyHint.BATTERY_NOT_REPORTED -> Text(
+                        "No battery percentage was reported during this ride.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    else -> Unit
                 }
             }
             ride.endReason?.let { reason ->
