@@ -45,8 +45,9 @@ fun TelemetryScreen(
     onHistory: () -> Unit,
     onRelay: () -> Unit,
 ) {
-    // Polling and ride recording live in the foreground service. Resuming the
-    // screen only re-arms the service; leaving it must never stop a ride.
+    // Polling runs in-process while the app is open; resuming only re-arms
+    // that (plus the foreground service if a local ride is already active).
+    // Leaving the screen must never stop an active ride.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.startPolling()
     }
@@ -70,7 +71,21 @@ fun TelemetryScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { ConnectionCard(viewModel) }
-            item { RideCard(viewModel) }
+            // No idle ride card: the scooter caches rides driven while the
+            // phone is away, so an active local ride is the only state that
+            // needs a card (see rideStatusPresentation).
+            rideStatusPresentation(
+                rideActive = viewModel.rideActive,
+                sampleCount = viewModel.rideSampleCount,
+                distanceKm = viewModel.rideDistanceKm,
+            )?.let { presentation ->
+                item {
+                    RideCard(
+                        presentation = presentation,
+                        onStopRide = { viewModel.stopRide() },
+                    )
+                }
+            }
             if (state == null) {
                 item {
                     SectionCard("Waiting") {
@@ -183,11 +198,12 @@ private fun ConnectionCard(viewModel: AppViewModel) {
 }
 
 /**
- * Ride state as reported by the recording service. The same state backs the
- * notification, so the screen and the shade can never disagree.
+ * Compact status for the local ride currently being recorded (the card only
+ * exists while one is active). The same ride state backs the notification,
+ * so the screen and the shade can never disagree.
  */
 @Composable
-private fun RideCard(viewModel: AppViewModel) {
+private fun RideCard(presentation: RideStatusPresentation, onStopRide: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -199,36 +215,16 @@ private fun RideCard(viewModel: AppViewModel) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (viewModel.rideActive) "Recording ride" else "Background recording",
+                    presentation.title,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                if (viewModel.rideActive) {
-                    TextButton(onClick = { viewModel.stopRide() }) { Text("Stop ride") }
-                }
+                TextButton(onClick = onStopRide) { Text("Stop ride") }
             }
-            if (viewModel.rideActive) {
-                Text(
-                    "%d samples · %.2f km".format(
-                        viewModel.rideSampleCount,
-                        viewModel.rideDistanceKm,
-                    ),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    "Recording continues with the screen off.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                Text(
-                    "Rides keep recording with the screen off. A ride starts " +
-                        "automatically when the scooter moves and ends after 2 minutes " +
-                        "without motion.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Text(
+                presentation.detail,
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }

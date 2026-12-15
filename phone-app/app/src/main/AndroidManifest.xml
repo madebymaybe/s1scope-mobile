@@ -7,11 +7,11 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Ride recording continues while the app is backgrounded or the screen is off. -->
+    <!-- Foreground service for an actively recorded local ride (backgrounded/screen off). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Partial wake lock + Wi-Fi lock so polls are not deferred with the screen off. -->
+    <!-- Partial wake lock + Wi-Fi lock so an active ride's polls are not deferred with the screen off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
@@ -32,7 +32,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Keeps polling and ride recording alive while the app is backgrounded. -->
+        <!-- Keeps an active local ride recording while the app is backgrounded. Not run while idle. -->
         <service
             android:name=".service.RideRecordingService"
             android:exported="false"

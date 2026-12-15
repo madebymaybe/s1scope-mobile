@@ -23,12 +23,16 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
-    // --- background recording --------------------------------------------
+    // --- session-left-enabled flag ----------------------------------------
 
     /**
-     * True while the ride-recording foreground service should keep running.
-     * Persisted so a service restarted by the system after a process death
-     * can rebuild its polling session from the saved connection.
+     * True when the previous LAN session was left enabled (set whenever a
+     * polling session starts, cleared only by an explicit disconnect).
+     * Persisted so auto-connect on the next cold start — and a service
+     * restarted by the system after a process death — can rebuild the
+     * session from the saved connection. It does *not* keep a foreground
+     * service running: that service exists only during an active local
+     * ride, and idle rides come from the scooter cache via sync.
      */
     fun isRecordingEnabled(): Boolean = prefs.getBoolean(KEY_RECORDING_ENABLED, false)
 

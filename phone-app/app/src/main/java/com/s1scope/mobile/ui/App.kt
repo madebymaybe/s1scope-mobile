@@ -25,7 +25,7 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
         mutableStateOf(initialScreen(viewModel.startupDecision))
     }
 
-    // Android 13+: the ongoing ride notification needs POST_NOTIFICATIONS.
+    // Android 13+: the active-ride notification needs POST_NOTIFICATIONS.
     // Denying it does not stop the foreground service, it only hides the
     // notification, so this is asked once and never blocks connecting.
     val context = LocalContext.current

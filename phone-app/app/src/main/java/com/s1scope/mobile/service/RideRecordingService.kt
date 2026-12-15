@@ -22,15 +22,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
- * Foreground service that keeps the polling loop and ride recorder alive while
- * the app is backgrounded or the screen is off.
+ * Foreground service that keeps an *active local ride* recording while the
+ * app is backgrounded or the screen is off.
+ *
+ * It is deliberately short-lived: the scooter caches telemetry itself, so
+ * the phone no longer needs a persistent service (or a waiting-for-motion
+ * notification) merely for being connected. The controller promotes this
+ * service only when a local ride becomes active and stops it as soon as the
+ * ride ends; idle polling and live telemetry run in-process in
+ * [RideSessionController] while the app is foreground, and backgrounded
+ * idle rides are recovered from the scooter cache via local/relay sync.
  *
  * The actual work lives in [RideSessionController]; this service only holds
- * the foreground lifetime (so the process is not frozen) and the ongoing
- * notification with the ride actions.
+ * the foreground lifetime (so the process is not frozen), the wake locks,
+ * and the ongoing notification with the ride actions, for the duration of
+ * that one ride. See [rideServiceDecision] / [rideNotificationPresentation].
  */
 class RideRecordingService : Service() {
 
@@ -56,7 +64,7 @@ class RideRecordingService : Service() {
         // Always go foreground first: a service started with
         // startForegroundService() must do this within five seconds, even if
         // the intent that woke it turns out to be a stop.
-        showForeground(NOTIFICATION_ID, buildNotification(controller.state.value))
+        showForeground(NOTIFICATION_ID, buildNotification(presentationFor(controller.state.value)))
         when (intent?.action) {
             ACTION_DISCONNECT -> {
                 controller.disconnect()
@@ -66,31 +74,47 @@ class RideRecordingService : Service() {
 
             ACTION_STOP_RIDE -> {
                 controller.stopRide("stopped")
+                // The ride is ending: the observer below (and the controller's
+                // ride-end reconciliation) stops this service rather than
+                // leaving an idle notification behind. NOT_STICKY: a revived
+                // idle service would only flash the placeholder.
                 ensureObserver()
-                return START_STICKY
+                return START_NOT_STICKY
             }
 
             else -> {
-                // ACTION_ENSURE from the UI, or a null intent after the system
-                // restarted the sticky service following a process death.
+                // ACTION_ENSURE (promoted by the controller for an active
+                // ride), or a null intent after the system restarted the
+                // sticky service following a process death.
                 val settings = SettingsStore(this)
                 val saved = settings.load()
                 val current = controller.state.value
-                val shouldRun = current.connected ||
+                val reviveSession = current.connected ||
                     (settings.isRecordingEnabled() && saved.host.isNotEmpty())
-                if (!shouldRun) {
+                // Keep the service only for an active ride. The one grace
+                // case is a sticky restart: recovery may still adopt a ride
+                // from the previous process, so the session is revived and
+                // the post-recovery reconciliation / observer stops the
+                // service again if recovery leaves it idle.
+                val keepService = current.recording ||
+                    (intent == null && reviveSession)
+                if (!keepService) {
                     stopRecording()
                     return START_NOT_STICKY
                 }
                 ensureObserver()
-                val host = current.host.ifEmpty { saved.host }
-                val port = if (current.port > 0) current.port else saved.port
-                val key = controller.apiKeyOr(saved.apiKey)
-                AppLog.i(
-                    TAG,
-                    "service started host=$host port=$port",
-                )
-                controller.startSession(host, port, key, current.scooterState)
+                if (reviveSession) {
+                    val host = current.host.ifEmpty { saved.host }
+                    val port = if (current.port > 0) current.port else saved.port
+                    val key = controller.apiKeyOr(saved.apiKey)
+                    if (host.isNotEmpty() && port > 0) {
+                        AppLog.i(
+                            TAG,
+                            "service started host=$host port=$port",
+                        )
+                        controller.startSession(host, port, key, current.scooterState)
+                    }
+                }
             }
         }
         return START_STICKY
@@ -113,20 +137,47 @@ class RideRecordingService : Service() {
         if (notificationJob != null) return
         notificationJob = scope.launch {
             controller.state.collect { state ->
-                if (foregroundStarted) {
-                    getSystemService(NotificationManager::class.java)
-                        .notify(NOTIFICATION_ID, buildNotification(state))
+                val presentation = presentationFor(state)
+                if (presentation != null) {
+                    if (foregroundStarted) {
+                        getSystemService(NotificationManager::class.java)
+                            .notify(NOTIFICATION_ID, buildNotification(presentation))
+                    }
+                } else if (controller.recoverySettled.value) {
+                    // No active ride: this service must not linger showing an
+                    // idle/waiting notification. Stopping is also the normal
+                    // ride-end path (the entry placeholder shown to satisfy
+                    // startForeground is removed with it). Before recovery
+                    // settles (sticky restart) the placeholder stays briefly
+                    // until recovery publishes or the reconciliation stops us.
+                    stopRecording()
                 }
             }
         }
     }
+
+    private fun presentationFor(state: RideSessionState): RideNotificationPresentation? =
+        rideNotificationPresentation(
+            recording = state.recording,
+            speedKmh = state.scooterState?.speedKmh,
+            distanceKm = state.rideDistanceKm,
+            sampleCount = state.rideSampleCount,
+            host = state.host,
+            port = state.port,
+        )
 
     private fun showForeground(id: Int, notification: Notification) {
         startForeground(id, notification)
         foregroundStarted = true
     }
 
-    private fun buildNotification(state: RideSessionState): Notification {
+    /**
+     * Builds the notification for [presentation]. A null presentation yields
+     * the transient entry placeholder only: `startForeground` needs *some*
+     * notification within five seconds of a `startForegroundService` start,
+     * and the observer removes it immediately by stopping when idle.
+     */
+    private fun buildNotification(presentation: RideNotificationPresentation?): Notification {
         val icon = Icon.createWithResource(this, R.drawable.ic_notification)
         val open = PendingIntent.getActivity(
             this,
@@ -147,46 +198,26 @@ class RideRecordingService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val title: String
-        val text: String
-        if (state.recording) {
-            title = "Recording ride"
-            val speed = state.scooterState?.speedKmh?.let { "%.0f km/h".format(Locale.US, it) }
-                ?: "– km/h"
-            text = "$speed · %.2f km · %d samples".format(
-                Locale.US,
-                state.rideDistanceKm,
-                state.rideSampleCount,
-            )
-        } else if (state.connected) {
-            title = "Connected to scooter"
-            text = when {
-                state.lastPollFailed -> "Reconnecting…"
-                else -> "Waiting for motion"
-            }
-        } else {
-            title = "S1 Scope"
-            text = "Not connected"
-        }
-
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(title)
-            .setContentText(text)
+            .setContentTitle(presentation?.title ?: "S1 Scope")
+            .setContentText(presentation?.text ?: "")
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setCategory(Notification.CATEGORY_SERVICE)
-        if (state.connected) builder.setSubText("${state.host}:${state.port}")
-        if (state.recording) {
+        presentation?.subText?.let { builder.setSubText(it) }
+        if (presentation?.showStopRideAction == true) {
             builder.addAction(
                 Notification.Action.Builder(icon, "Stop ride", stopRide).build(),
             )
         }
-        builder.addAction(
-            Notification.Action.Builder(icon, "Disconnect", disconnect).build(),
-        )
+        if (presentation?.showDisconnectAction == true) {
+            builder.addAction(
+                Notification.Action.Builder(icon, "Disconnect", disconnect).build(),
+            )
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
@@ -199,7 +230,7 @@ class RideRecordingService : Service() {
             "Ride recording",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Keeps recording a ride while the app is in the background"
+            description = "Shows controls while a ride is being recorded"
             setShowBadge(false)
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -214,9 +245,10 @@ class RideRecordingService : Service() {
 
     /**
      * A foreground service is not frozen, but with the screen off the CPU and
-     * Wi-Fi may still sleep between polls. A ride must not lose samples, so a
-     * partial wake lock and a high-performance Wi-Fi lock are held for the
-     * lifetime of the service and released in [onDestroy].
+     * Wi-Fi may still sleep between polls. An actively recorded ride must not
+     * lose samples, so a partial wake lock and a high-performance Wi-Fi lock
+     * are held for the (single-ride) lifetime of the service and released in
+     * [onDestroy]. Idle foreground polling needs neither: the screen is on.
      */
     private fun acquireLocks() {
         runCatching {
@@ -251,7 +283,12 @@ class RideRecordingService : Service() {
         const val ACTION_STOP_RIDE = "com.s1scope.mobile.action.STOP_RIDE"
         const val ACTION_DISCONNECT = "com.s1scope.mobile.action.DISCONNECT"
 
-        /** Starts (or reuses) the recording service. */
+        /**
+         * Starts (or reuses) the recording service for an active ride.
+         * Callers must apply [rideServiceDecision] first — this is never
+         * called merely because the app is connected and idle — and must be
+         * prepared for a background-start refusal (Android 12+).
+         */
         fun ensure(context: Context) {
             val intent = Intent(context, RideRecordingService::class.java)
                 .setAction(ACTION_ENSURE)

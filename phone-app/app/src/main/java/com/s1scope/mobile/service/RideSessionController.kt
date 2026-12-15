@@ -57,10 +57,18 @@ data class RideSessionState(
  * Process-wide owner of the polling loop and the ride recording session.
  *
  * It is deliberately a singleton independent of any activity or service
- * instance: the foreground service keeps the process alive, the controller
- * does the work, and the ViewModel only observes [state]. The pure start /
- * append / end and crash-recovery policy lives in [RideSession], which is what
- * the JVM tests exercise.
+ * instance: the controller does the work, and the ViewModel only observes
+ * [state]. The pure start / append / end and crash-recovery policy lives in
+ * [RideSession], which is what the JVM tests exercise.
+ *
+ * The foreground service is *not* the owner any more: the scooter caches
+ * telemetry itself, so the phone keeps no persistent service merely for
+ * being connected. Polling runs in-process while the app is foreground
+ * (live telemetry) and during an active local ride; the service is promoted
+ * only when a local ride becomes active, and stops when it ends. Idle and
+ * backgrounded, polling pauses and rides are recovered from the scooter
+ * cache via the separate local/relay sync client. The pure decisions behind
+ * this split live in [rideServiceDecision] / [shouldKeepPolling].
  */
 class RideSessionController private constructor(context: Context) {
 
@@ -97,6 +105,15 @@ class RideSessionController private constructor(context: Context) {
     // Recovery from a previous process runs once, before polling starts, so a
     // restarted service cannot create a second ride next to a stale open one.
     private val recoveryDone = CompletableDeferred<Unit>()
+    private val _recoverySettled = MutableStateFlow(false)
+
+    /**
+     * True once open-ride recovery has finished (an adopted ride, if any, is
+     * already published). The service uses it to tell a genuine idle state —
+     * where it must stop rather than show a waiting notification — from a
+     * sticky restart that is still waiting for recovery to adopt a ride.
+     */
+    val recoverySettled: StateFlow<Boolean> = _recoverySettled.asStateFlow()
 
     init {
         scope.launch {
@@ -105,6 +122,7 @@ class RideSessionController private constructor(context: Context) {
             } catch (error: Exception) {
                 AppLog.w(TAG_RIDE, "open ride recovery failed: ${error.message}")
             } finally {
+                _recoverySettled.value = true
                 recoveryDone.complete(Unit)
             }
         }
@@ -151,35 +169,116 @@ class RideSessionController private constructor(context: Context) {
         }
     }
 
-    /** The service is now in the foreground. */
+    /** The service is now in the foreground (only ever during an active ride). */
     fun onServiceStarted() {
         _state.update { it.copy(serviceRunning = true) }
     }
 
     /**
-     * The service is going away without an explicit disconnect (system kill,
-     * task removal). The ride is closed, the connection form stays filled.
+     * The service is going away. Polling is no longer tied to the service:
+     * it keeps running in-process while the app is foreground (live
+     * telemetry) or a ride is recording, and pauses only when idle in the
+     * background ([shouldKeepPolling]). A ride left open here is not closed
+     * speculatively — the normal end paths (ride end, Stop ride, disconnect)
+     * close it before stopping the service, and anything unexpected is
+     * closed or adopted by open-ride recovery on the next process start.
+     * If a ride is somehow still active, the lifetime reconciliation below
+     * attempts to re-promote a fresh service for it.
      */
     fun onServiceDestroyed() {
-        pollJob?.cancel()
-        pollJob = null
-        recoveryWatchdog?.cancel()
-        recoveryWatchdog = null
-        val end = synchronized(sessionLock) { session.onStop(clock(), "disconnected") }
-        if (end != null) scope.launch { endRide(end) }
-        _state.update {
-            it.copy(
-                serviceRunning = false,
-                recording = false,
-                rideId = null,
-                rideStartedAt = null,
-                rideSampleCount = 0,
-                rideDistanceKm = 0.0,
+        _state.update { it.copy(serviceRunning = false) }
+        val keepPolling = shouldKeepPolling(
+            connected = _state.value.connected,
+            recording = sessionIsRecording(),
+            appForeground = AppVisibility.isForeground,
+        )
+        if (!keepPolling && pollJob != null) {
+            pollJob?.cancel()
+            pollJob = null
+            AppLog.i(TAG_POLL, "polling paused: service stopped, idle and backgrounded")
+        }
+        reconcileServiceLifetime("service destroyed")
+    }
+
+    /**
+     * The app came to the foreground: resume in-process polling for a
+     * connected session (it may have paused while backgrounded idle) and
+     * promote the foreground service if a local ride is active. Called from
+     * the activity lifecycle and is idempotent — [startSession] reuses the
+     * running poll job. An explicit disconnect leaves `connected` false, so
+     * nothing resurrects here.
+     */
+    fun onAppForegrounded() {
+        if (_state.value.connected) {
+            val (h, p, k) = synchronized(connectionLock) { Triple(host, port, apiKey) }
+            if (h.isNotBlank() && p > 0) {
+                startSession(h, p, k, _state.value.scooterState)
+            }
+        }
+        reconcileServiceLifetime("app foreground")
+    }
+
+    /**
+     * The app went to the background. An active ride keeps polling and is
+     * promoted to (or kept in) the foreground service; idle, polling pauses
+     * and no service/notification remains — rides driven meanwhile come from
+     * the scooter cache via local/relay sync.
+     */
+    fun onAppBackgrounded() {
+        reconcileServiceLifetime("app background")
+        val keepPolling = shouldKeepPolling(
+            connected = _state.value.connected,
+            recording = sessionIsRecording(),
+            appForeground = false,
+        )
+        if (!keepPolling && pollJob != null) {
+            pollJob?.cancel()
+            pollJob = null
+            AppLog.i(
+                TAG_POLL,
+                "polling paused in background (idle); scooter cache/relay sync continue",
             )
         }
     }
 
-    /** User-initiated stop of the current ride; polling continues. */
+    /**
+     * Applies [rideServiceDecision] for the current session/service state:
+     * starts the foreground service only for an active local ride, and stops
+     * it as soon as no ride is active. Connection alone never starts it.
+     */
+    private fun reconcileServiceLifetime(reason: String) {
+        when (rideServiceDecision(sessionIsRecording(), _state.value.serviceRunning)) {
+            RideServiceDecision.START -> {
+                try {
+                    AppLog.i(TAG_POLL, "starting ride service ($reason): ride active")
+                    RideRecordingService.ensure(appContext)
+                } catch (error: Exception) {
+                    // Android 12+ refuses foreground-service starts from the
+                    // background. A ride is normally detected by a poll while
+                    // foreground, so this is a narrow race; recording simply
+                    // carries on in-process best-effort and the scooter cache
+                    // remains the source of truth for the ride.
+                    AppLog.w(
+                        TAG_POLL,
+                        "could not start ride service ($reason): ${error.message}",
+                    )
+                }
+            }
+
+            RideServiceDecision.STOP -> {
+                AppLog.i(TAG_POLL, "stopping ride service ($reason): no active ride")
+                RideRecordingService.stop(appContext)
+            }
+
+            RideServiceDecision.KEEP, RideServiceDecision.NONE -> Unit
+        }
+    }
+
+    /**
+     * User-initiated stop of the current ride; polling continues (in-process
+     * while foreground). The foreground service stops via [endRide]'s
+     * reconciliation once the ride row is closed.
+     */
     fun stopRide(reason: String) {
         val end = synchronized(sessionLock) { session.onStop(clock(), reason) }
         if (end != null) {
@@ -194,6 +293,7 @@ class RideSessionController private constructor(context: Context) {
                     rideDistanceKm = 0.0,
                 )
             }
+            reconcileServiceLifetime("stop ride (none active)")
         }
     }
 
@@ -297,6 +397,10 @@ class RideSessionController private constructor(context: Context) {
                         )
                         publishRideState()
                         _ridesChanged.tryEmit(Unit)
+                        // A local ride just became active: this is the one
+                        // moment the foreground service (and its notification)
+                        // is promoted, so recording survives backgrounding.
+                        reconcileServiceLifetime("ride started")
                     }
 
                     is RideSessionAction.Append -> {
@@ -351,13 +455,13 @@ class RideSessionController private constructor(context: Context) {
             )
         }
         _ridesChanged.tryEmit(Unit)
-        // With nobody looking, the ride-recording session is over: release the
-        // foreground service instead of polling forever. The connection stays
-        // configured and is re-armed when the app resumes or connects again.
-        if (!AppVisibility.isForeground) {
-            AppLog.i(TAG_POLL, "ride ended in background; stopping recording service")
-            RideRecordingService.stop(appContext)
-        }
+        // The ride is over, so the foreground service stops now (no idle
+        // waiting notification) whatever the visibility: in the foreground
+        // polling carries on in-process for live telemetry, in the
+        // background the service teardown pauses polling until the app next
+        // comes to the foreground. The connection stays configured either
+        // way; an explicit disconnect is the only thing that clears it.
+        reconcileServiceLifetime("ride ended")
     }
 
     private fun publishRideState() {
@@ -422,6 +526,10 @@ class RideSessionController private constructor(context: Context) {
         }
         // Rows were closed or adopted: history may be showing stale entries.
         _ridesChanged.tryEmit(Unit)
+        // Settle the service lifetime too: promote it for an adopted ride,
+        // or stop a sticky-restarted service that recovery left idle (its
+        // placeholder must not turn into a waiting notification).
+        reconcileServiceLifetime("open ride recovery")
     }
 
     /**

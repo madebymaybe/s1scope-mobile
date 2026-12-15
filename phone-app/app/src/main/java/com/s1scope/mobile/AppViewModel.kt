@@ -39,7 +39,6 @@ import com.s1scope.mobile.data.sync.SyncedRideSegmenter
 import com.s1scope.mobile.data.sync.SyncedSummary
 import com.s1scope.mobile.log.AppLog
 import com.s1scope.mobile.log.LogMasking
-import com.s1scope.mobile.service.RideRecordingService
 import com.s1scope.mobile.service.RideSessionController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -189,7 +188,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var activePort by mutableIntStateOf(ConnectionSettingsRules.DEFAULT_PORT)
         private set
 
-    // Live ride state (the service records it even while this screen is gone).
+    // Live ride state (mirrored from the controller; a ride keeps recording
+    // in the background only while its foreground service is promoted).
     var rideActive by mutableStateOf(false)
         private set
     var rideId by mutableStateOf<Long?>(null)
@@ -608,13 +608,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             "connected host=$host port=$port vehicleState=${state.vehicleState} " +
                 "speed=${state.speedKmh} odometer=${state.odometerKm}",
         )
-        // The controller polls from now on; the foreground service keeps the
-        // process alive when this screen goes away. startSession re-persists
-        // recording-enabled, undoing any earlier explicit disconnect.
+        // The controller polls in-process from now on (live telemetry while
+        // the app is open). No foreground service is started for merely
+        // being connected: the scooter caches rides driven while away, and
+        // the controller promotes the service only if a local ride actually
+        // becomes active. startSession re-persists recording-enabled,
+        // undoing any earlier explicit disconnect.
         explicitlyDisconnected = false
         hasConfiguredSession = true
         controller.startSession(host, port, key, state)
-        RideRecordingService.ensure(getApplication())
         // A fresh LAN host/API key may make the local sync endpoint usable
         // (or reachable at a new address). The client ignores the call while
         // already running and picks the new inputs up on its next attempt;
@@ -622,10 +624,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         relayClient.start(viewModelScope)
     }
 
-    /** Re-arms the recording service when the live screen resumes. */
+    /**
+     * Re-arms live polling when the live screen resumes: restarts the
+     * in-process poll loop (paused while backgrounded idle) and promotes
+     * the foreground service only if a local ride is active. Never starts
+     * the service for a merely-connected idle session.
+     */
     fun startPolling() {
         if (!controller.state.value.connected) return
-        RideRecordingService.ensure(getApplication())
+        controller.onAppForegrounded()
     }
 
     fun disconnect() {
@@ -644,7 +651,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         connectionError = null
     }
 
-    /** Ends the current ride but keeps the connection (and polling) alive. */
+    /** Ends the current ride but keeps the connection (and foreground polling) alive. */
     fun stopRide() {
         controller.stopRide("stopped by user")
     }
@@ -831,7 +838,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         discovery.stop()
         relayClient.stop()
-        // The ride-recording service owns polling and the database now; an
+        // The session controller owns polling and the database now; an
         // activity going away must not stop a ride or close the shared DB.
     }
 
