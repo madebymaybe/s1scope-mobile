@@ -12,6 +12,7 @@ import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
+import com.s1scope.mobile.data.RideSummaryStats
 import com.s1scope.mobile.data.ScooterApi
 import com.s1scope.mobile.data.ScooterState
 import com.s1scope.mobile.data.SettingsStore
@@ -110,8 +111,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var selectedRideSamples by mutableStateOf<List<RideSample>>(emptyList())
         private set
+    var selectedRideStats by mutableStateOf<RideSummaryStats?>(null)
+        private set
     var rideDetailLoading by mutableStateOf(false)
         private set
+
+    // Ride efficiency. The pack capacity is a user setting because the BMS
+    // does not report a reliable one; without it only %/km is shown.
+    var packCapacityWh by mutableStateOf<Double?>(null)
+        private set
+    var packCapacityWhInput by mutableStateOf("")
+    var packCapacityError by mutableStateOf<String?>(null)
 
     // Relay sync form and history.
     var relayHostInput by mutableStateOf("")
@@ -133,6 +143,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         hostInput = saved.host
         portInput = saved.port.toString()
         apiKeyInput = saved.apiKey
+
+        packCapacityWh = settingsStore.packCapacityWh()
+        packCapacityWhInput = packCapacityWh
+            ?.let { java.math.BigDecimal.valueOf(it).stripTrailingZeros().toPlainString() }
+            ?: ""
 
         val relay = settingsStore.loadRelay()
         relayConfig = relay
@@ -376,6 +391,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         controller.stopRide("stopped by user")
     }
 
+    /**
+     * Validates and persists the pack capacity used for Wh/km. An empty field
+     * clears it (only %/km is shown then); anything that is not a positive
+     * number is rejected instead of being silently dropped.
+     */
+    fun savePackCapacityWh() {
+        val text = packCapacityWhInput.trim().replace(',', '.')
+        val value = if (text.isEmpty()) {
+            null
+        } else {
+            val parsed = text.toDoubleOrNull()
+            if (parsed == null || !parsed.isFinite() || parsed <= 0.0) {
+                packCapacityError = "Enter a positive capacity in Wh, or leave it empty."
+                return
+            }
+            parsed
+        }
+        packCapacityError = null
+        packCapacityWh = value
+        settingsStore.savePackCapacityWh(value)
+        // Efficiency figures change with the capacity: refresh both views.
+        selectedRideStats = selectedRideStats?.let {
+            RideSummaryStats.compute(selectedRideSamples, value)
+        }
+        loadHistory()
+    }
+
     /** Validates, persists and applies the relay form; restarts the client. */
     fun saveRelaySettings() {
         val host = relayHostInput.trim()
@@ -416,7 +458,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun loadHistory() {
         viewModelScope.launch {
             historyLoading = true
-            rideSummaries = rides.rides()
+            rideSummaries = rides.rides(packCapacityWh)
             syncedSummaries = syncRepository.summariesOnIo()
             syncGaps = syncRepository.gapsOnIo()
             historyLoading = false
@@ -426,9 +468,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun openRide(ride: RideSummary) {
         selectedRide = ride
         selectedRideSamples = emptyList()
+        selectedRideStats = null
         viewModelScope.launch {
             rideDetailLoading = true
-            selectedRideSamples = rides.samples(ride.id)
+            val samples = rides.samples(ride.id)
+            selectedRideSamples = samples
+            // Same accumulator the history query uses, so both views agree.
+            selectedRideStats = RideSummaryStats.compute(samples, packCapacityWh)
             rideDetailLoading = false
         }
     }
@@ -436,6 +482,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun closeRideDetail() {
         selectedRide = null
         selectedRideSamples = emptyList()
+        selectedRideStats = null
     }
 
     override fun onCleared() {

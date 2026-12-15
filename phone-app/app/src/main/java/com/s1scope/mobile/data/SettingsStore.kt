@@ -36,6 +36,23 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_RECORDING_ENABLED, enabled).apply()
     }
 
+    // --- scooter -----------------------------------------------------------
+
+    /**
+     * Pack capacity in Wh, used only to convert ride efficiency from %/km to
+     * Wh/km. Null (unset) by default: the BMS does not report a reliable
+     * capacity, so the user must supply it.
+     */
+    fun packCapacityWh(): Double? =
+        prefs.getString(KEY_PACK_CAPACITY_WH, null)?.toDoubleOrNull()?.takeIf { it > 0.0 }
+
+    fun savePackCapacityWh(value: Double?) {
+        prefs.edit().apply {
+            if (value == null) remove(KEY_PACK_CAPACITY_WH)
+            else putString(KEY_PACK_CAPACITY_WH, value.toString())
+        }.apply()
+    }
+
     // --- relay sync -------------------------------------------------------
 
     /**
@@ -80,5 +97,6 @@ class SettingsStore(context: Context) {
         const val KEY_RELAY_ENABLED = "relay_enabled"
         const val KEY_PHONE_ID = "phone_id"
         const val KEY_RECORDING_ENABLED = "recording_enabled"
+        const val KEY_PACK_CAPACITY_WH = "pack_capacity_wh"
     }
 }

@@ -194,6 +194,57 @@ fun ConnectionScreen(
                 }
             }
 
+            Spacer(Modifier.height(16.dp))
+
+            // The BMS does not report a reliable pack capacity, so Wh/km is
+            // only available once the user supplies one here.
+            Card(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        "Ride efficiency",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    OutlinedTextField(
+                        value = viewModel.packCapacityWhInput,
+                        onValueChange = { value ->
+                            viewModel.packCapacityWhInput = value
+                                .filter { it.isDigit() || it == '.' || it == ',' }
+                                .take(8)
+                        },
+                        label = { Text("Scooter battery capacity (Wh)") },
+                        placeholder = { Text("e.g. 1170") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "Used to show Wh/km next to %/km in ride summaries. Leave it empty " +
+                            "if you do not know the pack capacity.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    viewModel.packCapacityError?.let { message ->
+                        Text(
+                            message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Button(
+                        onClick = viewModel::savePackCapacityWh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Save capacity")
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
             Row(
                 modifier = Modifier.align(Alignment.CenterHorizontally),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

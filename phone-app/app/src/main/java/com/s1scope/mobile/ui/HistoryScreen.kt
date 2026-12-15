@@ -32,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
+import com.s1scope.mobile.data.RideSummaryStats
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncedSummary
 import java.time.LocalDate
@@ -212,19 +214,20 @@ private fun RideCard(ride: RideSummary, onClick: () -> Unit) {
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    formatDuration(ride.startedAt, ride.endedAt),
+                    ride.stats?.let { formatDurationMs(it.durationMs) }
+                        ?: formatDuration(ride.startedAt, ride.endedAt),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                rideStats(ride),
+                rideEssentials(ride),
                 style = MaterialTheme.typography.bodyMedium,
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "${ride.host} · ${ride.sampleCount} samples",
+                rideSecondary(ride),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -301,7 +304,35 @@ private fun GapMarker(gap: SyncGap) {
     }
 }
 
-private fun rideStats(ride: RideSummary): String {
+/** Distance with more precision when it is short, so 0.4 km does not read as 0.4. */
+private fun formatDistanceKm(km: Double): String =
+    if (km < 10.0) "%.2f km".format(km) else "%.1f km".format(km)
+
+/** "%/km" always when available, "Wh/km" only with a configured capacity. */
+private fun formatEfficiency(stats: RideSummaryStats?): String {
+    if (stats == null) return "–"
+    val parts = buildList {
+        stats.percentPerKm?.let { add("%.2f %%/km".format(it)) }
+        stats.whPerKm?.let { add("%.1f Wh/km".format(it)) }
+    }
+    return if (parts.isEmpty()) "–" else parts.joinToString(" · ")
+}
+
+/** "82% → 64% (-18%)"; the signed part is the net change, so a charge is "+". */
+private fun formatBattery(stats: RideSummaryStats?): String? {
+    if (stats == null) return null
+    val start = stats.batteryStartPercent ?: return null
+    val end = stats.batteryEndPercent ?: return null
+    val delta = stats.batteryDeltaPercent
+    return if (delta != null && delta != 0.0) {
+        "%.0f%% → %.0f%% (%+.0f%%)".format(start, end, -delta)
+    } else {
+        "%.0f%% → %.0f%%".format(start, end)
+    }
+}
+
+/** Pre-stats fallback for rows that only carry the SQL projection. */
+private fun legacyRideStats(ride: RideSummary): String {
     val parts = buildList {
         ride.odometerDeltaKm?.let { add("%.1f km".format(it)) }
         ride.maxSpeedKmh?.let { add("max %.0f km/h".format(it)) }
@@ -311,6 +342,22 @@ private fun rideStats(ride: RideSummary): String {
     }
     return if (parts.isEmpty()) "No samples" else parts.joinToString(" · ")
 }
+
+/** The essentials of a ride row: distance, average speed, efficiency. */
+private fun rideEssentials(ride: RideSummary): String {
+    val stats = ride.stats ?: return legacyRideStats(ride)
+    val parts = buildList {
+        add(formatDistanceKm(stats.distanceKm))
+        stats.averageSpeedKmh?.let { add("avg %.1f km/h".format(it)) }
+        add(formatEfficiency(stats))
+    }
+    return parts.joinToString(" · ")
+}
+
+/** Battery, host and sample count: still available, but secondary. */
+private fun rideSecondary(ride: RideSummary): String =
+    listOfNotNull(formatBattery(ride.stats), ride.host, "${ride.sampleCount} samples")
+        .joinToString(" · ")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -338,46 +385,89 @@ fun RideDetailScreen(
                 }
             }
         } else {
+            // The raw samples stay available but secondary: collapsed until
+            // the user asks for them.
+            var samplesExpanded by rememberSaveable(ride.id) { mutableStateOf(false) }
             LazyColumn(
                 modifier = Modifier.padding(padding).fillMaxSize(),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                item { RideSummaryBlock(ride) }
-                item { SampleHeader() }
-                if (viewModel.rideDetailLoading) {
-                    item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                } else if (viewModel.selectedRideSamples.isEmpty()) {
-                    item {
-                        Text(
-                            "No samples recorded for this ride.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                item { RideSummaryCard(ride, viewModel.selectedRideStats) }
+                item {
+                    SamplesToggle(
+                        count = viewModel.selectedRideSamples.size,
+                        expanded = samplesExpanded,
+                        onToggle = { samplesExpanded = !samplesExpanded },
+                    )
+                }
+                if (samplesExpanded) {
+                    if (viewModel.rideDetailLoading) {
+                        item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    } else if (viewModel.selectedRideSamples.isEmpty()) {
+                        item {
+                            Text(
+                                "No samples recorded for this ride.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        item { SampleHeader() }
+                        items(viewModel.selectedRideSamples) { sample -> SampleRow(sample) }
                     }
-                } else {
-                    items(viewModel.selectedRideSamples) { sample -> SampleRow(sample) }
                 }
             }
         }
     }
 }
 
+/** The prominent part of the detail screen: what the ride amounted to. */
 @Composable
-private fun RideSummaryBlock(ride: RideSummary) {
+private fun RideSummaryCard(ride: RideSummary, stats: RideSummaryStats?) {
     Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                formatDateTime(ride.startedAt),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                "${formatDuration(ride.startedAt, ride.endedAt)} · ${ride.sampleCount} samples",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(rideStats(ride), style = MaterialTheme.typography.bodyMedium)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    formatDateTime(ride.startedAt),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "${ride.host} · ${stats?.sampleCount ?: ride.sampleCount} samples",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (stats == null) {
+                Text(legacyRideStats(ride), style = MaterialTheme.typography.bodyMedium)
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SummaryMetric("Duration", formatDurationMs(stats.durationMs), Modifier.weight(1f))
+                    SummaryMetric("Distance", formatDistanceKm(stats.distanceKm), Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SummaryMetric(
+                        "Average speed",
+                        stats.averageSpeedKmh?.let { "%.1f km/h".format(it) } ?: "–",
+                        Modifier.weight(1f),
+                    )
+                    SummaryMetric(
+                        "Max speed",
+                        stats.maxSpeedKmh?.let { "%.0f km/h".format(it) } ?: "–",
+                        Modifier.weight(1f),
+                    )
+                }
+                SummaryMetric("Battery", formatBattery(stats) ?: "–")
+                SummaryMetric("Efficiency", formatEfficiency(stats))
+                if (stats.percentPerKm != null && stats.packCapacityWh == null) {
+                    Text(
+                        "Set battery capacity for Wh/km (Connect → Ride efficiency).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             ride.endReason?.let { reason ->
                 Text(
                     "Ended: $reason",
@@ -385,10 +475,47 @@ private fun RideSummaryBlock(ride: RideSummary) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SummaryMetric(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun SamplesToggle(count: Int, expanded: Boolean, onToggle: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onToggle),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
-                ride.host,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                "Samples ($count)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                if (expanded) "Hide" else "Show",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
             )
         }
     }

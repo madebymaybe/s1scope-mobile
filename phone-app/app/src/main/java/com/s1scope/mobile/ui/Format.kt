@@ -19,7 +19,12 @@ fun formatDateTime(epochMillis: Long): String =
 
 fun formatDuration(startedAt: Long, endedAt: Long?): String {
     if (endedAt == null) return "in progress"
-    val seconds = ((endedAt - startedAt).coerceAtLeast(0)) / 1000
+    return formatDurationMs(endedAt - startedAt)
+}
+
+/** Same layout as [formatDuration] for an already measured span. */
+fun formatDurationMs(durationMs: Long): String {
+    val seconds = (durationMs.coerceAtLeast(0)) / 1000
     val hours = seconds / 3600
     val minutes = (seconds % 3600) / 60
     val secs = seconds % 60

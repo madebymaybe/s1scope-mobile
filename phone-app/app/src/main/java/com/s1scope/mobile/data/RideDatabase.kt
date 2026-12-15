@@ -39,6 +39,12 @@ data class RideSummary(
     val odometerDeltaKm: Double?,
     /** Why the ride was closed (idle, disconnected, stopped, interrupted…). */
     val endReason: String? = null,
+    /**
+     * Full summary computed from the samples (distance, speeds, battery,
+     * efficiency). Null only for rows built by tests or old call sites; the
+     * history UI falls back to the projected fields above.
+     */
+    val stats: RideSummaryStats? = null,
 )
 
 /**
@@ -164,7 +170,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         return writableDatabase.insertOrThrow("ride_samples", null, values)
     }
 
-    fun queryRides(): List<RideSummary> {
+    fun queryRides(packCapacityWh: Double? = null): List<RideSummary> {
         val sql = """
             SELECT r.id, r.host, r.started_at, r.ended_at, r.end_reason,
                    COUNT(s.id) AS sample_count,
@@ -176,7 +182,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             GROUP BY r.id
             ORDER BY r.started_at DESC
         """.trimIndent()
-        val distances = queryRideDistances()
+        val stats = queryRideStats(packCapacityWh)
         return readableDatabase.rawQuery(sql, null).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
@@ -192,8 +198,9 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                         maxBatteryPercent = cursor.doubleOrNull("max_battery"),
                         // Robust accumulation, not MAX-MIN: a parked source
                         // switch must not look like travel.
-                        odometerDeltaKm = distances[id]?.distanceKm,
+                        odometerDeltaKm = stats[id]?.distanceKm,
                         endReason = cursor.stringOrNull("end_reason"),
+                        stats = stats[id],
                     )
                     if (summary.isMeaningful()) add(summary)
                 }
@@ -202,29 +209,32 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     /**
-     * Distance per ride from consecutive samples. Reads the three fields the
-     * algorithm needs, ordered so each ride's samples are contiguous.
+     * Full per-ride summary from consecutive samples, one scan for all rides:
+     * the same [RideSummaryAccumulator] the detail screen uses on its samples.
+     * Ordered so each ride's samples are contiguous.
      */
-    private fun queryRideDistances(): Map<Long, DistanceResult> {
+    private fun queryRideStats(packCapacityWh: Double?): Map<Long, RideSummaryStats> {
         val sql = """
-            SELECT ride_id, recorded_at, speed_kmh, odometer_km
+            SELECT ride_id, recorded_at, speed_kmh, battery_percent, odometer_km
             FROM ride_samples
             ORDER BY ride_id, recorded_at
         """.trimIndent()
-        val accumulators = HashMap<Long, RideDistance.Accumulator>()
+        val accumulators = HashMap<Long, RideSummaryAccumulator>()
         readableDatabase.rawQuery(sql, null).use { cursor ->
             val rideCol = cursor.getColumnIndexOrThrow("ride_id")
             val atCol = cursor.getColumnIndexOrThrow("recorded_at")
             val speedCol = cursor.getColumnIndexOrThrow("speed_kmh")
+            val batteryCol = cursor.getColumnIndexOrThrow("battery_percent")
             val odoCol = cursor.getColumnIndexOrThrow("odometer_km")
             while (cursor.moveToNext()) {
                 val rideId = cursor.getLong(rideCol)
-                val input = DistanceInput(
-                    at = cursor.getLong(atCol),
+                accumulators.getOrPut(rideId) { RideSummaryAccumulator(packCapacityWh) }.add(
+                    recordedAt = cursor.getLong(atCol),
                     speedKmh = if (cursor.isNull(speedCol)) null else cursor.getDouble(speedCol),
+                    batteryPercent =
+                        if (cursor.isNull(batteryCol)) null else cursor.getDouble(batteryCol),
                     odometerKm = if (cursor.isNull(odoCol)) null else cursor.getDouble(odoCol),
                 )
-                accumulators.getOrPut(rideId) { RideDistance.Accumulator() }.add(input)
             }
         }
         return accumulators.mapValues { it.value.result() }

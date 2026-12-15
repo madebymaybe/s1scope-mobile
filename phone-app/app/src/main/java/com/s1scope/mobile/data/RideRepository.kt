@@ -18,8 +18,8 @@ class RideRepository(private val database: RideDatabase) {
         reason: String? = null,
     ) = withContext(Dispatchers.IO) { database.closeRide(rideId, at, reason) }
 
-    suspend fun rides(): List<RideSummary> =
-        withContext(Dispatchers.IO) { database.queryRides() }
+    suspend fun rides(packCapacityWh: Double? = null): List<RideSummary> =
+        withContext(Dispatchers.IO) { database.queryRides(packCapacityWh) }
 
     suspend fun samples(rideId: Long): List<RideSample> =
         withContext(Dispatchers.IO) { database.querySamples(rideId) }
