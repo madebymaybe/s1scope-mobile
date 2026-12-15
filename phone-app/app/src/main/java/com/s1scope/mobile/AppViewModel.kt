@@ -28,6 +28,9 @@ import com.s1scope.mobile.data.sync.RelaySyncConfig
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncRepository
 import com.s1scope.mobile.data.sync.SyncStatus
+import com.s1scope.mobile.data.sync.SyncedHistoryPaging
+import com.s1scope.mobile.data.sync.SyncedRideGroup
+import com.s1scope.mobile.data.sync.SyncedRideSegmenter
 import com.s1scope.mobile.data.sync.SyncedSummary
 import com.s1scope.mobile.log.AppLog
 import com.s1scope.mobile.log.LogMasking
@@ -144,7 +147,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var syncGaps by mutableStateOf<List<SyncGap>>(emptyList())
         private set
 
+    // Synced history detail (one scooter, segmented into ride-like groups).
+    var selectedSyncedSummary by mutableStateOf<SyncedSummary?>(null)
+        private set
+    var syncedGroups by mutableStateOf<List<SyncedRideGroup>>(emptyList())
+        private set
+    var syncedTrailingGaps by mutableStateOf<List<SyncGap>>(emptyList())
+        private set
+    var syncedDetailLoading by mutableStateOf(false)
+        private set
+    var syncedDetailLoadedRecords by mutableIntStateOf(0)
+        private set
+    var syncedDetailTotalRecords by mutableIntStateOf(0)
+        private set
+
+    /** True when the record ceiling was reached before the whole backlog was read. */
+    val syncedDetailTruncated: Boolean
+        get() = syncedDetailLoadedRecords < syncedDetailTotalRecords
+
     private var discoveryRetryJob: Job? = null
+    private var syncedDetailJob: Job? = null
 
     init {
         val saved = settingsStore.load()
@@ -485,6 +507,63 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             syncGaps = syncRepository.gapsOnIo()
             historyLoading = false
         }
+    }
+
+    /**
+     * Opens one scooter's synced backlog. Records are streamed in ascending
+     * pages into [SyncedRideSegmenter], so a large history costs bounded
+     * memory: one group accumulator plus a capped sample preview per group.
+     */
+    fun openSyncedHistory(summary: SyncedSummary) {
+        syncedDetailJob?.cancel()
+        selectedSyncedSummary = summary
+        syncedGroups = emptyList()
+        syncedTrailingGaps = emptyList()
+        syncedDetailLoadedRecords = 0
+        syncedDetailTotalRecords = 0
+        syncedDetailLoading = true
+        syncedDetailJob = viewModelScope.launch {
+            val total = syncRepository.recordCountOnIo(summary.scooterIdHex)
+            val gaps = syncRepository.gapsOnIo()
+                .filter { it.scooterIdHex.equals(summary.scooterIdHex, ignoreCase = true) }
+            val segmenter = SyncedRideSegmenter(
+                packCapacityWh = packCapacityWh,
+                gaps = gaps,
+            )
+            var after = Long.MIN_VALUE
+            var loaded = 0
+            while (loaded < SyncedHistoryPaging.MAX_RECORDS) {
+                val limit = minOf(
+                    SyncedHistoryPaging.PAGE_SIZE,
+                    SyncedHistoryPaging.MAX_RECORDS - loaded,
+                )
+                val page = syncRepository.recordsOnIo(summary.scooterIdHex, after, limit)
+                if (page.isEmpty()) break
+                page.forEach(segmenter::offer)
+                loaded += page.size
+                after = SyncedHistoryPaging.nextAfter(page) ?: break
+                if (!SyncedHistoryPaging.hasMore(page.size, loaded)) break
+            }
+            // A newer open (or Back) may have replaced this load meanwhile.
+            if (selectedSyncedSummary != summary) return@launch
+            val segments = segmenter.finish()
+            syncedGroups = segments.groups
+            syncedTrailingGaps = segments.trailingGaps
+            syncedDetailLoadedRecords = loaded
+            syncedDetailTotalRecords = total
+            syncedDetailLoading = false
+        }
+    }
+
+    fun closeSyncedDetail() {
+        syncedDetailJob?.cancel()
+        syncedDetailJob = null
+        selectedSyncedSummary = null
+        syncedGroups = emptyList()
+        syncedTrailingGaps = emptyList()
+        syncedDetailLoadedRecords = 0
+        syncedDetailTotalRecords = 0
+        syncedDetailLoading = false
     }
 
     fun openRide(ride: RideSummary) {

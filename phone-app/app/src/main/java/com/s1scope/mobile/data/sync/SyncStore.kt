@@ -24,8 +24,25 @@ interface SyncStore {
 
     fun syncedSummaries(): List<SyncedSummary>
 
+    /** Records durably stored for one scooter (hex id, case-insensitive). */
+    fun syncedRecordCount(scooterIdHex: String): Int
+
+    /**
+     * One ascending page of a scooter's records after [afterSequence], for the
+     * history detail. Callers page with the last returned sequence so a large
+     * backlog never becomes one huge list.
+     */
+    fun syncedRecords(
+        scooterIdHex: String,
+        afterSequence: Long = Long.MIN_VALUE,
+        limit: Int = DEFAULT_PAGE_SIZE,
+    ): List<SyncedSample>
+
     companion object {
         const val MAX_GAPS = 100
+
+        /** One source of truth for the detail paging size. */
+        const val DEFAULT_PAGE_SIZE = SyncedHistoryPaging.PAGE_SIZE
     }
 }
 
@@ -39,4 +56,14 @@ class SyncRepository(private val store: SyncStore) : SyncStore by store {
 
     suspend fun summariesOnIo(): List<SyncedSummary> =
         withContext(Dispatchers.IO) { store.syncedSummaries() }
+
+    suspend fun recordCountOnIo(scooterIdHex: String): Int =
+        withContext(Dispatchers.IO) { store.syncedRecordCount(scooterIdHex) }
+
+    suspend fun recordsOnIo(
+        scooterIdHex: String,
+        afterSequence: Long,
+        limit: Int,
+    ): List<SyncedSample> =
+        withContext(Dispatchers.IO) { store.syncedRecords(scooterIdHex, afterSequence, limit) }
 }

@@ -93,6 +93,19 @@ object SyncSchema {
             "MIN(wall_ms) AS earliest_wall, MAX(wall_ms) AS latest_wall " +
             "FROM $TABLE_RECORDS " +
             "GROUP BY $COL_SCOOTER_ID ORDER BY latest_wall DESC"
+
+    const val SQL_SYNCED_RECORD_COUNT =
+        "SELECT COUNT(*) FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ?"
+
+    /**
+     * One ascending page of a scooter's records for the detail screen. The
+     * cursor is the last sequence of the previous page, so a large backlog is
+     * streamed instead of materialised at once.
+     */
+    const val SQL_SELECT_SYNCED_RECORDS_PAGE =
+        "SELECT $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, pack_voltage " +
+            "FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ? AND $COL_SEQUENCE > ? " +
+            "ORDER BY $COL_SEQUENCE ASC LIMIT ?"
 }
 
 /**

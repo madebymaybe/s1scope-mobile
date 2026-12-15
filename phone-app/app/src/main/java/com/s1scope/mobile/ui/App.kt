@@ -54,6 +54,7 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
     // disabled so the system closes the app.
     fun navigateBack() {
         if (screen == AppScreen.RIDE_DETAIL) viewModel.closeRideDetail()
+        if (screen == AppScreen.SYNCED_DETAIL) viewModel.closeSyncedDetail()
         screen = backTarget(screen, viewModel.isConnected) ?: return
     }
 
@@ -78,9 +79,18 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
                 viewModel.openRide(ride)
                 screen = AppScreen.RIDE_DETAIL
             },
+            onOpenSynced = { entry ->
+                viewModel.openSyncedHistory(entry.summary)
+                screen = AppScreen.SYNCED_DETAIL
+            },
         )
 
         AppScreen.RIDE_DETAIL -> RideDetailScreen(
+            viewModel = viewModel,
+            onBack = { navigateBack() },
+        )
+
+        AppScreen.SYNCED_DETAIL -> SyncedDetailScreen(
             viewModel = viewModel,
             onBack = { navigateBack() },
         )

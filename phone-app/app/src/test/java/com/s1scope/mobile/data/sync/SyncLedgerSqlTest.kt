@@ -47,6 +47,45 @@ class SyncLedgerSqlTest {
             ps.executeUpdate() > 0
         }
 
+    private fun insertSampleRecord(
+        scooterHex: String,
+        sequence: Long,
+        wall: Long,
+        speed: Double?,
+        battery: Double?,
+        voltage: Double?,
+    ) {
+        db.prepareStatement(SyncSchema.SQL_INSERT_RECORD).use { ps ->
+            ps.setString(1, scooterHex)
+            ps.setLong(2, sequence)
+            ps.setInt(3, 1)
+            ps.setLong(4, sequence)
+            ps.setLong(5, wall)
+            if (speed == null) ps.setNull(6, Types.REAL) else ps.setDouble(6, speed)
+            if (battery == null) ps.setNull(7, Types.REAL) else ps.setDouble(7, battery)
+            if (voltage == null) ps.setNull(8, Types.REAL) else ps.setDouble(8, voltage)
+            ps.setBytes(9, byteArrayOf(1, 2))
+            ps.setLong(10, 0)
+            ps.executeUpdate()
+        }
+    }
+
+    private fun recordPage(scooterHex: String, after: Long, limit: Int): List<Long> =
+        db.prepareStatement(SyncSchema.SQL_SELECT_SYNCED_RECORDS_PAGE).use { ps ->
+            ps.setString(1, scooterHex)
+            ps.setLong(2, after)
+            ps.setInt(3, limit)
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.getLong(1)) }
+            }
+        }
+
+    private fun recordCount(scooterHex: String): Int =
+        db.prepareStatement(SyncSchema.SQL_SYNCED_RECORD_COUNT).use { ps ->
+            ps.setString(1, scooterHex)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else 0 }
+        }
+
     private fun sequencesAbove(scooterHex: String, from: Long): List<Long> =
         db.prepareStatement(SyncSchema.SQL_SEQUENCES_ABOVE).use { ps ->
             ps.setString(1, scooterHex)
@@ -102,6 +141,26 @@ class SyncLedgerSqlTest {
         writeWatermark("aa", 7)
         assertEquals("upsert, not a duplicate-key failure", 7L, readWatermark("aa"))
         assertEquals(0L, readWatermark("bb"))
+    }
+
+    @Test
+    fun `record page is ascending, cursor based, limited and scooter scoped`() {
+        insertSampleRecord("aa", 2, 2_000, speed = 10.0, battery = 80.0, voltage = 57.0)
+        insertSampleRecord("aa", 1, 1_000, speed = 5.0, battery = 81.0, voltage = 58.0)
+        insertSampleRecord("aa", 3, 3_000, speed = 12.0, battery = 79.0, voltage = 56.5)
+        insertSampleRecord("bb", 1, 9_000, speed = 99.0, battery = 50.0, voltage = 50.0)
+
+        assertEquals(3, recordCount("aa"))
+        assertEquals(1, recordCount("bb"))
+        assertEquals(0, recordCount("cc"))
+
+        // Ordering is by sequence, not insertion order, and limited per page.
+        assertEquals(listOf(1L, 2L), recordPage("aa", Long.MIN_VALUE, 2))
+        // The cursor is the last sequence of the previous page.
+        assertEquals(listOf(3L), recordPage("aa", 2, 2))
+        assertEquals(emptyList<Long>(), recordPage("aa", 3, 2))
+        // Another scooter has its own sequence space.
+        assertEquals(listOf(1L), recordPage("bb", Long.MIN_VALUE, 10))
     }
 
     @Test

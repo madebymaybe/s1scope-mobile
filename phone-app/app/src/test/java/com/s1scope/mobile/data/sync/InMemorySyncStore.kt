@@ -74,5 +74,30 @@ class InMemorySyncStore(
             )
         }
 
+    override fun syncedRecordCount(scooterIdHex: String): Int =
+        records.values.count { Hex.encode(it.scooterId).equals(scooterIdHex, ignoreCase = true) }
+
+    override fun syncedRecords(
+        scooterIdHex: String,
+        afterSequence: Long,
+        limit: Int,
+    ): List<SyncedSample> =
+        records.values
+            .filter {
+                Hex.encode(it.scooterId).equals(scooterIdHex, ignoreCase = true) &&
+                    it.sequence > afterSequence
+            }
+            .sortedBy { it.sequence }
+            .take(limit)
+            .map {
+                SyncedSample(
+                    sequence = it.sequence,
+                    recordedAt = it.wallClockMillis,
+                    speedKmh = it.speedKmh,
+                    batteryPercent = it.batteryPercent,
+                    packVoltage = it.packVoltage,
+                )
+            }
+
     fun storedCount(): Int = records.size
 }

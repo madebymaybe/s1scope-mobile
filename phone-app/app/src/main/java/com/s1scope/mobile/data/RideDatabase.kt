@@ -12,7 +12,9 @@ import com.s1scope.mobile.data.sync.ScooterWatermark
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncSchema
 import com.s1scope.mobile.data.sync.SyncStore
+import com.s1scope.mobile.data.sync.SyncedHistoryPaging
 import com.s1scope.mobile.data.sync.SyncedRecord
+import com.s1scope.mobile.data.sync.SyncedSample
 import com.s1scope.mobile.data.sync.SyncedSummary
 
 data class RideSample(
@@ -410,6 +412,39 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                             lastSequence = cursor.getLong(3),
                             earliestWallClockMillis = cursor.getLong(4),
                             latestWallClockMillis = cursor.getLong(5),
+                        )
+                    )
+                }
+            }
+        }
+
+    override fun syncedRecordCount(scooterIdHex: String): Int =
+        readableDatabase.rawQuery(SyncSchema.SQL_SYNCED_RECORD_COUNT, arrayOf(scooterIdHex))
+            .use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+
+    /**
+     * Ascending, cursor-based page of one scooter's synced records. The detail
+     * screen streams pages with [SyncedHistoryPaging] so a large backlog is
+     * never materialised as one list.
+     */
+    override fun syncedRecords(
+        scooterIdHex: String,
+        afterSequence: Long,
+        limit: Int,
+    ): List<SyncedSample> =
+        readableDatabase.rawQuery(
+            SyncSchema.SQL_SELECT_SYNCED_RECORDS_PAGE,
+            arrayOf(scooterIdHex, afterSequence.toString(), limit.toString()),
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        SyncedSample(
+                            sequence = cursor.getLong(0),
+                            recordedAt = cursor.getLong(1),
+                            speedKmh = cursor.doubleOrNull("speed_kmh"),
+                            batteryPercent = cursor.doubleOrNull("battery_percent"),
+                            packVoltage = cursor.doubleOrNull("pack_voltage"),
                         )
                     )
                 }

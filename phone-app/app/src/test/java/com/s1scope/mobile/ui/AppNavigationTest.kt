@@ -30,6 +30,12 @@ class AppNavigationTest {
     }
 
     @Test
+    fun `synced detail returns to history`() {
+        assertEquals(AppScreen.HISTORY, backTarget(AppScreen.SYNCED_DETAIL, isConnected = false))
+        assertEquals(AppScreen.HISTORY, backTarget(AppScreen.SYNCED_DETAIL, isConnected = true))
+    }
+
+    @Test
     fun `relay settings return to the connection screen`() {
         assertEquals(AppScreen.CONNECT, backTarget(AppScreen.RELAY, isConnected = false))
     }

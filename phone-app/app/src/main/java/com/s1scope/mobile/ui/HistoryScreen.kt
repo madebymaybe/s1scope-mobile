@@ -55,6 +55,7 @@ fun HistoryScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit,
     onOpenRide: (RideSummary) -> Unit,
+    onOpenSynced: (SyncedHistoryEntry) -> Unit,
 ) {
     LaunchedEffect(Unit) { viewModel.loadHistory() }
 
@@ -89,7 +90,7 @@ fun HistoryScreen(
                 )
             }
 
-            else -> HistoryList(viewModel, padding, onOpenRide)
+            else -> HistoryList(viewModel, padding, onOpenRide, onOpenSynced)
         }
     }
 }
@@ -100,6 +101,7 @@ private fun HistoryList(
     viewModel: AppViewModel,
     padding: PaddingValues,
     onOpenRide: (RideSummary) -> Unit,
+    onOpenSynced: (SyncedHistoryEntry) -> Unit,
 ) {
     val syncedEntries = HistoryGrouping.syncedWithGaps(viewModel.syncedSummaries, viewModel.syncGaps)
     val dayGroups = HistoryGrouping.groupRidesByDay(viewModel.rideSummaries)
@@ -115,7 +117,7 @@ private fun HistoryList(
             item { EmptyHint("Nothing synced from the relay yet.") }
         } else {
             items(syncedEntries, key = { "sync-${it.summary.scooterIdHex}" }) { entry ->
-                SyncedCard(entry)
+                SyncedCard(entry, onClick = { onOpenSynced(entry) })
             }
             if (syncedEntries.any { it.gaps.isNotEmpty() }) {
                 item {
@@ -237,9 +239,9 @@ private fun RideCard(ride: RideSummary, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SyncedCard(entry: SyncedHistoryEntry) {
+private fun SyncedCard(entry: SyncedHistoryEntry, onClick: () -> Unit) {
     val summary = entry.summary
-    Card(Modifier.fillMaxWidth()) {
+    Card(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Column(Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -277,6 +279,12 @@ private fun SyncedCard(entry: SyncedHistoryEntry) {
                 )
                 for (gap in entry.gaps) GapMarker(gap)
             }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Open rides and samples ›",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
     }
 }
@@ -290,7 +298,7 @@ private fun syncedSpan(summary: SyncedSummary): String? =
     }
 
 @Composable
-private fun GapMarker(gap: SyncGap) {
+internal fun GapMarker(gap: SyncGap) {
     Surface(
         color = MaterialTheme.colorScheme.tertiaryContainer,
         shape = RoundedCornerShape(8.dp),
@@ -306,11 +314,11 @@ private fun GapMarker(gap: SyncGap) {
 }
 
 /** Distance with more precision when it is short, so 0.4 km does not read as 0.4. */
-private fun formatDistanceKm(km: Double): String =
+internal fun formatDistanceKm(km: Double): String =
     if (km < 10.0) "%.2f km".format(km) else "%.1f km".format(km)
 
 /** "%/km" always when available, "Wh/km" only with a configured capacity. */
-private fun formatEfficiency(stats: RideSummaryStats?): String {
+internal fun formatEfficiency(stats: RideSummaryStats?): String {
     if (stats == null) return "–"
     val parts = buildList {
         stats.percentPerKm?.let { add("%.2f %%/km".format(it)) }
@@ -329,7 +337,7 @@ private fun formatEfficiency(stats: RideSummaryStats?): String {
 }
 
 /** "avg 57.8 V · 58.2 → 56.1 V · drop 2.1 V"; voltage needs no capacity. */
-private fun formatPackVoltage(stats: RideSummaryStats, average: Double): String {
+internal fun formatPackVoltage(stats: RideSummaryStats, average: Double): String {
     val parts = buildList {
         add("avg %.1f V".format(average))
         val start = stats.packVoltageStart
@@ -348,7 +356,7 @@ private fun formatPackVoltage(stats: RideSummaryStats, average: Double): String 
 private const val VOLTAGE_DROP_EPS = 0.05
 
 /** "82% → 64% (-18%)"; the signed part is the net change, so a charge is "+". */
-private fun formatBattery(stats: RideSummaryStats?): String? {
+internal fun formatBattery(stats: RideSummaryStats?): String? {
     if (stats == null) return null
     val start = stats.batteryStartPercent ?: return null
     val end = stats.batteryEndPercent ?: return null
@@ -518,7 +526,7 @@ private fun RideSummaryCard(ride: RideSummary, stats: RideSummaryStats?) {
 }
 
 @Composable
-private fun SummaryMetric(label: String, value: String, modifier: Modifier = Modifier) {
+internal fun SummaryMetric(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier) {
         Text(
             label,
@@ -534,7 +542,7 @@ private fun SummaryMetric(label: String, value: String, modifier: Modifier = Mod
 }
 
 @Composable
-private fun SamplesToggle(count: Int, expanded: Boolean, onToggle: () -> Unit) {
+internal fun SamplesToggle(count: Int, expanded: Boolean, onToggle: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -560,7 +568,7 @@ private fun SamplesToggle(count: Int, expanded: Boolean, onToggle: () -> Unit) {
 }
 
 @Composable
-private fun SampleHeader() {
+internal fun SampleHeader() {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -584,7 +592,7 @@ private fun HeaderText(text: String, modifier: Modifier = Modifier, align: TextA
 }
 
 @Composable
-private fun SampleRow(sample: RideSample) {
+internal fun SampleRow(sample: RideSample) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,

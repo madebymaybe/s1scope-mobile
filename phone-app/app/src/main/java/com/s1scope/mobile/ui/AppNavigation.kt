@@ -1,7 +1,7 @@
 package com.s1scope.mobile.ui
 
 /** Top-level destinations of the app. */
-enum class AppScreen { CONNECT, TELEMETRY, HISTORY, RIDE_DETAIL, RELAY }
+enum class AppScreen { CONNECT, TELEMETRY, HISTORY, RIDE_DETAIL, SYNCED_DETAIL, RELAY }
 
 /**
  * Where the system back button goes from [screen], or `null` when back should
@@ -15,5 +15,6 @@ fun backTarget(screen: AppScreen, isConnected: Boolean): AppScreen? = when (scre
     AppScreen.CONNECT, AppScreen.TELEMETRY -> null
     AppScreen.HISTORY -> if (isConnected) AppScreen.TELEMETRY else AppScreen.CONNECT
     AppScreen.RIDE_DETAIL -> AppScreen.HISTORY
+    AppScreen.SYNCED_DETAIL -> AppScreen.HISTORY
     AppScreen.RELAY -> AppScreen.CONNECT
 }
