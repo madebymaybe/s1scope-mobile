@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.data.BatteryHealthEstimate
 import com.s1scope.mobile.data.EfficiencyHint
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
@@ -48,6 +49,7 @@ import com.s1scope.mobile.data.RideSummaryStats
 import com.s1scope.mobile.data.RideTrail
 import com.s1scope.mobile.data.sync.SyncGap
 import java.time.LocalDate
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,12 +84,21 @@ fun HistoryScreen(
                 modifier = Modifier.padding(padding).fillMaxSize().padding(32.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    "No rides recorded yet.\nConnect to the scooter to start one.",
-                    textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    // The estimate card stays reachable (with its honest
+                    // empty state) even before any ride/sync exists.
+                    EstimatedBatteryHealthCard(
+                        estimates = viewModel.batteryHealthEstimates,
+                        nominalPackCapacityWh = viewModel.packCapacityWh,
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        "No rides recorded yet.\nConnect to the scooter to start one.",
+                        textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             else -> HistoryList(viewModel, padding, onOpenRide, onOpenSynced)
@@ -112,6 +123,16 @@ private fun HistoryList(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Estimated capacity/SOH from coulomb counting, at the top of
+        // history. Labelled as estimated from charge data so it is never
+        // confused with the BMS "Battery health" telemetry row.
+        item(key = "battery-health-estimate") {
+            EstimatedBatteryHealthCard(
+                estimates = viewModel.batteryHealthEstimates,
+                nominalPackCapacityWh = viewModel.packCapacityWh,
+            )
+        }
+
         item { SectionTitle("Synced from relay") }
         if (syncedEntries.isEmpty()) {
             item { EmptyHint("Nothing synced from the relay yet.") }
@@ -147,6 +168,139 @@ private fun HistoryList(
         }
     }
 }
+
+/**
+ * "Estimated battery health": capacity/SOH counted from charge/discharge
+ * sessions in the synced stream. Always labelled as estimated from charge
+ * data and kept distinct from the BMS-reported "Battery health" row on the
+ * telemetry screen, which this neither replaces nor duplicates.
+ */
+@Composable
+internal fun EstimatedBatteryHealthCard(
+    estimates: List<BatteryHealthEstimate>,
+    nominalPackCapacityWh: Double?,
+) {
+    val presentation = remember(estimates, nominalPackCapacityWh) {
+        estimatedBatteryHealth(estimates, nominalPackCapacityWh)
+    }
+    val latest = presentation.latest
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "Estimated battery health",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "Estimated from charge data by counting charge in and out " +
+                        "of the pack. This is not the BMS \u201CBattery health\u201D reading.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (latest == null) {
+                Text(
+                    "Not enough charge data yet \u2014 a charge or discharge session " +
+                        "with at least a 20% battery swing over about 10 minutes " +
+                        "of samples is needed before a capacity can be estimated.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SummaryMetric(
+                        "Estimated capacity",
+                        formatEstimatedCapacityWh(latest),
+                        Modifier.weight(1f),
+                    )
+                    presentation.sohPercent?.let { soh ->
+                        SummaryMetric(
+                            "State of health",
+                            "%.1f %%".format(Locale.US, soh),
+                            Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (latest.estimatedCapacityWh != null) {
+                    Text(
+                        "Capacity ${formatEstimatedCapacityAh(latest)}" +
+                            presentation.sohPercent?.let { soh ->
+                                " \u00B7 SOH %.1f%% of your %.0f Wh pack".format(
+                                    Locale.US,
+                                    soh,
+                                    presentation.nominalPackCapacityWh ?: 0.0,
+                                )
+                            }.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                if (presentation.sohPercent == null) {
+                    Text(
+                        "Set your pack capacity in Connection \u2192 Ride efficiency " +
+                            "to show SOH % against it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    estimateDetailsLine(latest),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    estimateThroughputLine(latest),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (presentation.recent.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Recent estimates",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        for (estimate in presentation.recent) {
+                            Text(
+                                estimateRecentLine(estimate),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** "Charge · 20 Dec 2026, 01:05 · 2h 05m · ΔSoC +62% · GOOD · avg 28.5 °C". */
+internal fun estimateDetailsLine(estimate: BatteryHealthEstimate): String =
+    listOfNotNull(
+        batterySessionLabel(estimate.sessionType),
+        formatDateTime(estimate.endedAtMs),
+        formatDurationMs(estimate.endedAtMs - estimate.startedAtMs),
+        "ΔSoC ${formatDeltaSoc(estimate)}",
+        "${estimate.quality.name} quality",
+        estimate.averageTemperatureC?.let { "avg %.1f °C".format(Locale.US, it) },
+    ).joinToString(" · ")
+
+/** "Counted 12.3 Ah · 660 Wh over 125 samples". */
+internal fun estimateThroughputLine(estimate: BatteryHealthEstimate): String =
+    listOfNotNull(
+        "Counted %.1f Ah".format(Locale.US, estimate.throughputAh),
+        estimate.throughputWh?.let { "%.0f Wh".format(Locale.US, it) },
+        "${estimate.sampleCount} samples",
+    ).joinToString(" · ")
+
+/** One compact row of the recent-estimates list. */
+internal fun estimateRecentLine(estimate: BatteryHealthEstimate): String =
+    listOfNotNull(
+        formatDateTime(estimate.endedAtMs),
+        batterySessionLabel(estimate.sessionType),
+        formatEstimatedCapacityWh(estimate),
+        "ΔSoC ${formatDeltaSoc(estimate)}",
+        estimate.quality.name,
+    ).joinToString(" · ")
 
 @Composable
 private fun LogMenu() {

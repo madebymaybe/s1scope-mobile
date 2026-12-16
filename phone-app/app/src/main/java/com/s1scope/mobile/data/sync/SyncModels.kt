@@ -20,6 +20,15 @@ package com.s1scope.mobile.data.sync
  * finite, in-range fix that is not `(0, 0)`, otherwise both stay null — a
  * record that carried only one coordinate, or a bogus one, stores no location
  * rather than half a position. They are the trail points of a synced ride.
+ *
+ * [batteryCurrentA], [chargingCurrentA], [chargingVoltageV] and
+ * [packTemperatureC] are the flattened inputs of the coulomb-counting battery
+ * estimator (`BatteryHealthEstimator` in the data package), decoded from
+ * protocol fields 9 / 27 / 30 / 19. Sign conventions are the protocol's
+ * (see `SampleFieldId` there): battery current is positive while charging and
+ * negative while discharging; charger output current/voltage are >= 0 while
+ * charging. Like every flattened field they stay null when the delta-encoded
+ * payload did not carry them on this record; the estimator forward-fills.
  */
 data class SyncedRecord(
     val scooterId: ByteArray,
@@ -34,6 +43,14 @@ data class SyncedRecord(
     val odometerKm: Double? = null,
     val latitudeDeg: Double? = null,
     val longitudeDeg: Double? = null,
+    /** Pack current, + charging / − discharging (protocol field 9). */
+    val batteryCurrentA: Double? = null,
+    /** Charger output current, >= 0 while charging (protocol field 27). */
+    val chargingCurrentA: Double? = null,
+    /** Charger output voltage (protocol field 30). */
+    val chargingVoltageV: Double? = null,
+    /** Pack temperature in °C (protocol field 19). */
+    val packTemperatureC: Double? = null,
 )
 
 /** Contiguous, durably stored watermark for one scooter. */

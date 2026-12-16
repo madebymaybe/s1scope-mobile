@@ -25,6 +25,16 @@ data class SyncedSample(
     /** Validated GPS fix of this record (both null when it had none). */
     val latitudeDeg: Double? = null,
     val longitudeDeg: Double? = null,
+    /**
+     * Coulomb-counting inputs of this record (see `SyncedRecord`): pack
+     * current (+ charging / − discharging), charger output current/voltage
+     * and pack temperature. Null when the delta-encoded payload did not
+     * carry the field on this record; the battery estimator forward-fills.
+     */
+    val batteryCurrentA: Double? = null,
+    val chargingCurrentA: Double? = null,
+    val chargingVoltageV: Double? = null,
+    val packTemperatureC: Double? = null,
 ) {
     /**
      * The shape [RideSummaryAccumulator] consumes. Motor current and vehicle

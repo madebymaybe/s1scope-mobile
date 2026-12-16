@@ -45,8 +45,12 @@ class SyncLedgerSqlTest {
             ps.setNull(9, Types.REAL)
             ps.setNull(10, Types.REAL)
             ps.setNull(11, Types.REAL)
-            ps.setBytes(12, byteArrayOf(1, 2))
-            ps.setLong(13, 0)
+            ps.setNull(12, Types.REAL)
+            ps.setNull(13, Types.REAL)
+            ps.setNull(14, Types.REAL)
+            ps.setNull(15, Types.REAL)
+            ps.setBytes(16, byteArrayOf(1, 2))
+            ps.setLong(17, 0)
             ps.executeUpdate() > 0
         }
 
@@ -73,8 +77,12 @@ class SyncLedgerSqlTest {
             if (odometer == null) ps.setNull(9, Types.REAL) else ps.setDouble(9, odometer)
             if (latitude == null) ps.setNull(10, Types.REAL) else ps.setDouble(10, latitude)
             if (longitude == null) ps.setNull(11, Types.REAL) else ps.setDouble(11, longitude)
-            ps.setBytes(12, byteArrayOf(1, 2))
-            ps.setLong(13, 0)
+            ps.setNull(12, Types.REAL)
+            ps.setNull(13, Types.REAL)
+            ps.setNull(14, Types.REAL)
+            ps.setNull(15, Types.REAL)
+            ps.setBytes(16, byteArrayOf(1, 2))
+            ps.setLong(17, 0)
             ps.executeUpdate()
         }
     }

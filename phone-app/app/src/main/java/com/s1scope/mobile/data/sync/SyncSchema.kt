@@ -11,6 +11,7 @@ object SyncSchema {
     const val TABLE_RECORDS = "synced_records"
     const val TABLE_GAPS = "sync_gaps"
     const val TABLE_WATERMARKS = "sync_watermarks"
+    const val TABLE_BATTERY_HEALTH_ESTIMATES = "battery_health_estimates"
 
     const val COL_SCOOTER_ID = "scooter_id"
     const val COL_SEQUENCE = "sequence"
@@ -18,6 +19,38 @@ object SyncSchema {
     // The phone stores the scooter id as lower-case hex text: it is an opaque
     // routing handle here, and TEXT keeps every query parameter a plain
     // String, which rawQuery can bind (unlike ByteArray/blobs).
+
+    /**
+     * The v6 battery-estimates table, kept separate so an upgrade from v2..v5
+     * can create just it (the synced_records columns arrive via the v6
+     * ALTERs). A fresh database gets it through [CREATE_TABLES] below.
+     */
+    val CREATE_BATTERY_HEALTH_TABLES: List<String> = listOf(
+        """
+        CREATE TABLE IF NOT EXISTS $TABLE_BATTERY_HEALTH_ESTIMATES (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            $COL_SCOOTER_ID TEXT NOT NULL,
+            session_type TEXT NOT NULL,
+            quality TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER NOT NULL,
+            first_sequence INTEGER NOT NULL,
+            last_sequence INTEGER NOT NULL,
+            delta_soc_percent REAL NOT NULL,
+            throughput_ah REAL NOT NULL,
+            throughput_wh REAL,
+            estimated_capacity_ah REAL NOT NULL,
+            estimated_capacity_wh REAL,
+            average_temperature_c REAL,
+            sample_count INTEGER NOT NULL,
+            coverage_ratio REAL NOT NULL,
+            UNIQUE ($COL_SCOOTER_ID, session_type, started_at, ended_at,
+                    first_sequence, last_sequence)
+        )
+        """.trimIndent(),
+        "CREATE INDEX IF NOT EXISTS battery_health_estimates_scooter_ended " +
+            "ON $TABLE_BATTERY_HEALTH_ESTIMATES ($COL_SCOOTER_ID, ended_at DESC)",
+    )
 
     val CREATE_TABLES: List<String> = listOf(
         """
@@ -34,6 +67,10 @@ object SyncSchema {
             odometer_km REAL,
             latitude_deg REAL,
             longitude_deg REAL,
+            battery_current_a REAL,
+            charging_current_a REAL,
+            charging_voltage_v REAL,
+            pack_temperature_c REAL,
             payload BLOB NOT NULL,
             received_at INTEGER NOT NULL
         )
@@ -59,14 +96,15 @@ object SyncSchema {
             updated_at INTEGER NOT NULL
         )
         """.trimIndent(),
-    )
+    ) + CREATE_BATTERY_HEALTH_TABLES
 
     const val SQL_INSERT_RECORD =
         "INSERT OR IGNORE INTO $TABLE_RECORDS " +
             "($COL_SCOOTER_ID, $COL_SEQUENCE, kind, monotonic_ns, wall_ms, " +
             "speed_kmh, battery_percent, pack_voltage, odometer_km, " +
-            "latitude_deg, longitude_deg, payload, received_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "latitude_deg, longitude_deg, battery_current_a, charging_current_a, " +
+            "charging_voltage_v, pack_temperature_c, payload, received_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
     /**
      * Relay-ledger v4: the odometer is sampled inside the node payload, and
@@ -90,6 +128,52 @@ object SyncSchema {
 
     const val MIGRATION_V5_ADD_LONGITUDE_DEG =
         "ALTER TABLE $TABLE_RECORDS ADD COLUMN longitude_deg REAL"
+
+    /**
+     * Relay-ledger v6: the coulomb-counting inputs of the battery estimator
+     * (protocol fields 9/27/30/19) are stored flattened next to the payload.
+     * Existing rows keep their data and read NULL here (the estimator simply
+     * has no current/temperature for those records), because the old payload
+     * is still intact but was not decoded for these fields when it was stored.
+     */
+    const val MIGRATION_V6_ADD_BATTERY_CURRENT_A =
+        "ALTER TABLE $TABLE_RECORDS ADD COLUMN battery_current_a REAL"
+
+    const val MIGRATION_V6_ADD_CHARGING_CURRENT_A =
+        "ALTER TABLE $TABLE_RECORDS ADD COLUMN charging_current_a REAL"
+
+    const val MIGRATION_V6_ADD_CHARGING_VOLTAGE_V =
+        "ALTER TABLE $TABLE_RECORDS ADD COLUMN charging_voltage_v REAL"
+
+    const val MIGRATION_V6_ADD_PACK_TEMPERATURE_C =
+        "ALTER TABLE $TABLE_RECORDS ADD COLUMN pack_temperature_c REAL"
+
+    /** Battery-estimate columns, in [SQL_SELECT_BATTERY_HEALTH_ESTIMATES] order. */
+    const val BATTERY_HEALTH_ESTIMATE_COLUMNS =
+        "$COL_SCOOTER_ID, session_type, quality, started_at, ended_at, " +
+            "first_sequence, last_sequence, delta_soc_percent, throughput_ah, " +
+            "throughput_wh, estimated_capacity_ah, estimated_capacity_wh, " +
+            "average_temperature_c, sample_count, coverage_ratio"
+
+    /**
+     * One estimate insert. `INSERT OR IGNORE` against the table's unique
+     * session key makes a rebuild that somehow repeats a session harmless;
+     * the rebuild itself deletes the scooter's rows first (see
+     * [SQL_DELETE_BATTERY_HEALTH_ESTIMATES]), so this is belt and braces.
+     */
+    const val SQL_INSERT_BATTERY_HEALTH_ESTIMATE =
+        "INSERT OR IGNORE INTO $TABLE_BATTERY_HEALTH_ESTIMATES " +
+            "($BATTERY_HEALTH_ESTIMATE_COLUMNS) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+    const val SQL_DELETE_BATTERY_HEALTH_ESTIMATES =
+        "DELETE FROM $TABLE_BATTERY_HEALTH_ESTIMATES WHERE $COL_SCOOTER_ID = ?"
+
+    /** One scooter's estimates, newest session first. */
+    const val SQL_SELECT_BATTERY_HEALTH_ESTIMATES =
+        "SELECT $BATTERY_HEALTH_ESTIMATE_COLUMNS " +
+            "FROM $TABLE_BATTERY_HEALTH_ESTIMATES WHERE $COL_SCOOTER_ID = ? " +
+            "ORDER BY ended_at DESC, started_at DESC, first_sequence DESC"
 
     /** Streams stored sequences above a watermark in ascending order. */
     const val SQL_SEQUENCES_ABOVE =
@@ -131,7 +215,8 @@ object SyncSchema {
      */
     const val SQL_SELECT_SYNCED_RECORDS_PAGE =
         "SELECT $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, pack_voltage, odometer_km, " +
-            "latitude_deg, longitude_deg " +
+            "latitude_deg, longitude_deg, battery_current_a, charging_current_a, " +
+            "charging_voltage_v, pack_temperature_c " +
             "FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ? AND $COL_SEQUENCE > ? " +
             "ORDER BY $COL_SEQUENCE ASC LIMIT ?"
 }

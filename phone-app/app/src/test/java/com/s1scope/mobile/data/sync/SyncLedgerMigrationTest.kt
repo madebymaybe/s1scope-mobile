@@ -62,6 +62,16 @@ class SyncLedgerMigrationTest {
         }
     }
 
+    /** Applies the v6 estimator columns, as an upgrade from v5..v2 does. */
+    private fun Connection.applyV6EstimatorColumns() {
+        createStatement().use { statement ->
+            statement.execute(SyncSchema.MIGRATION_V6_ADD_BATTERY_CURRENT_A)
+            statement.execute(SyncSchema.MIGRATION_V6_ADD_CHARGING_CURRENT_A)
+            statement.execute(SyncSchema.MIGRATION_V6_ADD_CHARGING_VOLTAGE_V)
+            statement.execute(SyncSchema.MIGRATION_V6_ADD_PACK_TEMPERATURE_C)
+        }
+    }
+
     @Test
     fun `v4 migration preserves existing synced rows and adds the odometer column`() {
         DriverManager.getConnection("jdbc:sqlite::memory:").use { db ->
@@ -93,9 +103,10 @@ class SyncLedgerMigrationTest {
                 }
             }
 
-            // Continuing the upgrade to the current schema (v5), so the
+            // Continuing the upgrade to the current schema (v6), so the
             // production insert/page SQL below can run as written.
             db.applyV5Coordinates()
+            db.applyV6EstimatorColumns()
 
             // A new record written through the production insert carries it.
             db.prepareStatement(SyncSchema.SQL_INSERT_RECORD).use { ps ->
@@ -110,8 +121,12 @@ class SyncLedgerMigrationTest {
                 ps.setDouble(9, 1234.75)
                 ps.setNull(10, Types.REAL)
                 ps.setNull(11, Types.REAL)
-                ps.setBytes(12, byteArrayOf(5, 6))
-                ps.setLong(13, 0)
+                ps.setNull(12, Types.REAL)
+                ps.setNull(13, Types.REAL)
+                ps.setNull(14, Types.REAL)
+                ps.setNull(15, Types.REAL)
+                ps.setBytes(16, byteArrayOf(5, 6))
+                ps.setLong(17, 0)
                 assertEquals(1, ps.executeUpdate())
             }
             db.prepareStatement(SyncSchema.SQL_SELECT_SYNCED_RECORDS_PAGE).use { ps ->
@@ -137,6 +152,7 @@ class SyncLedgerMigrationTest {
             createLegacySchema(db)
             db.createStatement().use { it.execute(SyncSchema.MIGRATION_V4_ADD_ODOMETER_KM) }
             db.applyV5Coordinates()
+            db.applyV6EstimatorColumns()
 
             db.prepareStatement(SyncSchema.SQL_INSERT_RECORD).use { ps ->
                 fun insert(): Int {
@@ -151,8 +167,12 @@ class SyncLedgerMigrationTest {
                     ps.setNull(9, Types.REAL)
                     ps.setNull(10, Types.REAL)
                     ps.setNull(11, Types.REAL)
-                    ps.setBytes(12, byteArrayOf(7, 8))
-                    ps.setLong(13, 0)
+                    ps.setNull(12, Types.REAL)
+                    ps.setNull(13, Types.REAL)
+                    ps.setNull(14, Types.REAL)
+                    ps.setNull(15, Types.REAL)
+                    ps.setBytes(16, byteArrayOf(7, 8))
+                    ps.setLong(17, 0)
                     return ps.executeUpdate()
                 }
                 assertEquals("duplicate is ignored, not an error", 0, insert())
@@ -196,6 +216,10 @@ class SyncLedgerMigrationTest {
                 }
             }
 
+            // Bring the ledger to the current schema so the production
+            // insert/page SQL below can run as written.
+            db.applyV6EstimatorColumns()
+
             // A new record written through the production insert carries its fix.
             db.prepareStatement(SyncSchema.SQL_INSERT_RECORD).use { ps ->
                 ps.setString(1, "aabb")
@@ -209,8 +233,12 @@ class SyncLedgerMigrationTest {
                 ps.setDouble(9, 1234.75)
                 ps.setDouble(10, 16.991393)
                 ps.setDouble(11, 73.308865)
-                ps.setBytes(12, byteArrayOf(5, 6))
-                ps.setLong(13, 0)
+                ps.setNull(12, Types.REAL)
+                ps.setNull(13, Types.REAL)
+                ps.setNull(14, Types.REAL)
+                ps.setNull(15, Types.REAL)
+                ps.setBytes(16, byteArrayOf(5, 6))
+                ps.setLong(17, 0)
                 assertEquals(1, ps.executeUpdate())
             }
             db.prepareStatement(SyncSchema.SQL_SELECT_SYNCED_RECORDS_PAGE).use { ps ->
@@ -230,6 +258,84 @@ class SyncLedgerMigrationTest {
                         listOf(null to null, null to null, 16.991393 to 73.308865),
                         fixes,
                     )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `v6 migration preserves v5 rows with null estimator inputs and stores new ones`() {
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { db ->
+            // A v5 ledger: legacy rows plus odometer and coordinate columns.
+            createLegacySchema(db)
+            db.createStatement().use { statement ->
+                statement.execute(SyncSchema.MIGRATION_V4_ADD_ODOMETER_KM)
+            }
+            db.applyV5Coordinates()
+
+            db.applyV6EstimatorColumns()
+            db.createStatement().use { statement ->
+                for (sql in SyncSchema.CREATE_BATTERY_HEALTH_TABLES) statement.execute(sql)
+            }
+
+            // Existing rows are intact, estimator inputs NULL (unknown, not 0).
+            db.createStatement().use { statement ->
+                statement.executeQuery(
+                    "SELECT sequence, battery_percent, battery_current_a, " +
+                        "charging_current_a, charging_voltage_v, pack_temperature_c " +
+                        "FROM synced_records ORDER BY sequence",
+                ).use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(1L, rs.getLong("sequence"))
+                    assertEquals(80.0, rs.getDouble("battery_percent"), 0.0)
+                    for (column in listOf(
+                        "battery_current_a", "charging_current_a",
+                        "charging_voltage_v", "pack_temperature_c",
+                    )) {
+                        rs.getDouble(column)
+                        assertTrue("pre-v6 row has no $column", rs.wasNull())
+                    }
+                    assertTrue(rs.next())
+                    assertEquals(2L, rs.getLong("sequence"))
+                    assertTrue(!rs.next())
+                }
+            }
+
+            // A new record written through the production insert carries its
+            // estimator inputs, and the page query returns them (columns 9-12).
+            db.prepareStatement(SyncSchema.SQL_INSERT_RECORD).use { ps ->
+                ps.setString(1, "aabb")
+                ps.setLong(2, 3)
+                ps.setInt(3, 1)
+                ps.setLong(4, 7)
+                ps.setLong(5, 1_700_000_004_000L)
+                ps.setNull(6, Types.REAL)
+                ps.setDouble(7, 81.0)
+                ps.setDouble(8, 57.1)
+                ps.setNull(9, Types.REAL)
+                ps.setNull(10, Types.REAL)
+                ps.setNull(11, Types.REAL)
+                ps.setDouble(12, 5.25) // battery_current_a, + while charging
+                ps.setDouble(13, 5.0) // charging_current_a
+                ps.setDouble(14, 58.4) // charging_voltage_v
+                ps.setDouble(15, 29.5) // pack_temperature_c
+                ps.setBytes(16, byteArrayOf(5, 6))
+                ps.setLong(17, 0)
+                assertEquals(1, ps.executeUpdate())
+            }
+            db.prepareStatement(SyncSchema.SQL_SELECT_SYNCED_RECORDS_PAGE).use { ps ->
+                ps.setString(1, "aabb")
+                ps.setLong(2, Long.MIN_VALUE)
+                ps.setInt(3, 10)
+                ps.executeQuery().use { rs ->
+                    var lastInputs: List<Double?> = emptyList()
+                    while (rs.next()) {
+                        lastInputs = listOf(9, 10, 11, 12).map { column ->
+                            val value = rs.getDouble(column)
+                            if (rs.wasNull()) null else value
+                        }
+                    }
+                    assertEquals(listOf(5.25, 5.0, 58.4, 29.5), lastInputs)
                 }
             }
         }

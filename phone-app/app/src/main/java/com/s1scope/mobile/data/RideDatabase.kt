@@ -111,20 +111,34 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         for (statement in SyncSchema.CREATE_TABLES) db.execSQL(statement)
     }
 
+    /** The v6 estimates table (also part of [SyncSchema.CREATE_TABLES]). */
+    private fun createBatteryHealthEstimateTables(db: SQLiteDatabase) {
+        for (statement in SyncSchema.CREATE_BATTERY_HEALTH_TABLES) db.execSQL(statement)
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // Incremental migration: existing rides are kept. v2 adds the relay
         // sync ledger, v3 the end reason of a ride, v4 the odometer column of
-        // the sync ledger, v5 the GPS columns of both ledgers.
+        // the sync ledger, v5 the GPS columns of both ledgers, v6 the
+        // coulomb-counting columns and the battery-estimates table.
         if (oldVersion < 2) createSyncTables(db)
         if (oldVersion < 3) db.execSQL("ALTER TABLE rides ADD COLUMN end_reason TEXT")
-        // A database created by the v2 block above already has the v5 schema,
-        // so only a ledger from v2/v3 needs the odometer column added and
-        // only a ledger from v2..v4 needs the coordinate columns.
+        // A database created by the v2 block above already has the current
+        // schema, so only a ledger that pre-dates each column needs it added.
         if (oldVersion in 2..3) db.execSQL(SyncSchema.MIGRATION_V4_ADD_ODOMETER_KM)
         if (oldVersion in 2..4) {
             db.execSQL(SyncSchema.MIGRATION_V5_ADD_LATITUDE_DEG)
             db.execSQL(SyncSchema.MIGRATION_V5_ADD_LONGITUDE_DEG)
         }
+        if (oldVersion in 2..5) {
+            db.execSQL(SyncSchema.MIGRATION_V6_ADD_BATTERY_CURRENT_A)
+            db.execSQL(SyncSchema.MIGRATION_V6_ADD_CHARGING_CURRENT_A)
+            db.execSQL(SyncSchema.MIGRATION_V6_ADD_CHARGING_VOLTAGE_V)
+            db.execSQL(SyncSchema.MIGRATION_V6_ADD_PACK_TEMPERATURE_C)
+        }
+        // IF NOT EXISTS: harmless for a ledger just created above, and the
+        // only way a v2..v5 ledger gains the estimates table.
+        if (oldVersion < 6) createBatteryHealthEstimateTables(db)
         // ride_samples exists in every version that can reach this upgrade,
         // and no creation path above adds these columns to it.
         if (oldVersion < 5) {
@@ -359,6 +373,10 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                         putNullable("odometer_km", record.odometerKm)
                         putNullable("latitude_deg", latitudeDeg)
                         putNullable("longitude_deg", longitudeDeg)
+                        putNullable("battery_current_a", record.batteryCurrentA)
+                        putNullable("charging_current_a", record.chargingCurrentA)
+                        putNullable("charging_voltage_v", record.chargingVoltageV)
+                        putNullable("pack_temperature_c", record.packTemperatureC)
                         put("payload", record.payload)
                         put("received_at", now)
                     },
@@ -499,11 +517,137 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                             odometerKm = cursor.doubleOrNull("odometer_km"),
                             latitudeDeg = latitudeDeg,
                             longitudeDeg = longitudeDeg,
+                            batteryCurrentA = cursor.doubleOrNull("battery_current_a"),
+                            chargingCurrentA = cursor.doubleOrNull("charging_current_a"),
+                            chargingVoltageV = cursor.doubleOrNull("charging_voltage_v"),
+                            packTemperatureC = cursor.doubleOrNull("pack_temperature_c"),
                         )
                     )
                 }
             }
         }
+
+    // --- battery capacity / SOH estimates ----------------------------------
+    //
+    // Estimates are a pure function of the synced_records stream, so they are
+    // rebuilt wholesale per scooter (delete + re-insert in one transaction)
+    // whenever history is loaded or a sync import lands. At this data scale a
+    // full recompute is cheap, and rebuilding — rather than incrementally
+    // appending — is what makes the operation idempotent: running it twice
+    // leaves exactly the same rows, never duplicates.
+
+    /**
+     * Recomputes one scooter's estimates from its synced records and replaces
+     * the stored rows atomically. Returns how many estimates were stored.
+     * Records are paged in sequence order (the estimator needs all of them,
+     * but the page cursor keeps each read bounded).
+     */
+    fun rebuildBatteryHealthEstimates(
+        scooterIdHex: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        val scooterHex = scooterIdHex.lowercase()
+        val inputs = mutableListOf<BatteryHealthSampleInput>()
+        var after = Long.MIN_VALUE
+        while (true) {
+            val page = syncedRecords(
+                scooterHex,
+                afterSequence = after,
+                limit = SyncedHistoryPaging.PAGE_SIZE,
+            )
+            if (page.isEmpty()) break
+            page.mapTo(inputs) { BatteryHealthSampleInput.fromSynced(it) }
+            after = SyncedHistoryPaging.nextAfter(page) ?: break
+            if (page.size < SyncedHistoryPaging.PAGE_SIZE) break
+        }
+        val estimates = BatteryHealthEstimator.estimate(
+            scooterHex,
+            inputs,
+            BatteryHealthEstimatorConfig(nowMs = nowMs),
+        )
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                SyncSchema.SQL_DELETE_BATTERY_HEALTH_ESTIMATES,
+                arrayOf<Any>(scooterHex),
+            )
+            for (estimate in estimates) {
+                db.insertWithOnConflict(
+                    SyncSchema.TABLE_BATTERY_HEALTH_ESTIMATES,
+                    null,
+                    estimate.toContentValues(),
+                    SQLiteDatabase.CONFLICT_IGNORE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return estimates.size
+    }
+
+    /** Rebuilds estimates for every scooter that has synced records. */
+    fun rebuildAllBatteryHealthEstimates(
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int = syncedSummaries().sumOf { rebuildBatteryHealthEstimates(it.scooterIdHex, nowMs) }
+
+    /** One scooter's stored estimates, newest session first. */
+    fun queryBatteryHealthEstimates(scooterIdHex: String): List<BatteryHealthEstimate> =
+        readableDatabase.rawQuery(
+            SyncSchema.SQL_SELECT_BATTERY_HEALTH_ESTIMATES,
+            arrayOf(scooterIdHex.lowercase()),
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    // A row with an unrecognised enum name (a future schema
+                    // written by a newer build) is skipped, never crashed on.
+                    val type = cursor.getString(1)
+                        ?.let { runCatching { BatteryHealthSessionType.valueOf(it) }.getOrNull() }
+                        ?: continue
+                    val quality = cursor.getString(2)
+                        ?.let { runCatching { BatteryHealthQuality.valueOf(it) }.getOrNull() }
+                        ?: continue
+                    add(
+                        BatteryHealthEstimate(
+                            scooterIdHex = cursor.getString(0),
+                            sessionType = type,
+                            quality = quality,
+                            startedAtMs = cursor.getLong(3),
+                            endedAtMs = cursor.getLong(4),
+                            firstSequence = cursor.getLong(5),
+                            lastSequence = cursor.getLong(6),
+                            deltaSocPercent = cursor.getDouble(7),
+                            throughputAh = cursor.getDouble(8),
+                            throughputWh = cursor.doubleOrNull("throughput_wh"),
+                            estimatedCapacityAh = cursor.getDouble(10),
+                            estimatedCapacityWh = cursor.doubleOrNull("estimated_capacity_wh"),
+                            averageTemperatureC = cursor.doubleOrNull("average_temperature_c"),
+                            sampleCount = cursor.getInt(13),
+                            coverageRatio = cursor.getDouble(14),
+                        ),
+                    )
+                }
+            }
+        }
+
+    private fun BatteryHealthEstimate.toContentValues(): ContentValues = ContentValues().apply {
+        put(SyncSchema.COL_SCOOTER_ID, scooterIdHex.lowercase())
+        put("session_type", sessionType.name)
+        put("quality", quality.name)
+        put("started_at", startedAtMs)
+        put("ended_at", endedAtMs)
+        put("first_sequence", firstSequence)
+        put("last_sequence", lastSequence)
+        put("delta_soc_percent", deltaSocPercent)
+        put("throughput_ah", throughputAh)
+        putNullable("throughput_wh", throughputWh)
+        put("estimated_capacity_ah", estimatedCapacityAh)
+        putNullable("estimated_capacity_wh", estimatedCapacityWh)
+        putNullable("average_temperature_c", averageTemperatureC)
+        put("sample_count", sampleCount)
+        put("coverage_ratio", coverageRatio)
+    }
 
     private fun ContentValues.putNullable(key: String, value: String?) {
         if (value == null) putNull(key) else put(key, value)
@@ -536,8 +680,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     private companion object {
         const val DATABASE_NAME = "s1scope_rides.db"
 
-        /** v5 adds the latitude/longitude columns of both ledgers. */
-        const val DATABASE_VERSION = 5
+        /** v6 adds the coulomb-counting columns and battery-estimates table. */
+        const val DATABASE_VERSION = 6
 
         /** Below this a session never moved. */
         const val MIN_RIDE_SPEED_KMH = 0.5

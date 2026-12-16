@@ -77,6 +77,11 @@ class EnvelopeDecoderTest {
         // This sample carries no GPS fields: no location is stored.
         assertNull(record.latitudeDeg)
         assertNull(record.longitudeDeg)
+        // ...and no estimator inputs: they stay null (delta records omit them).
+        assertNull(record.batteryCurrentA)
+        assertNull(record.chargingCurrentA)
+        assertNull(record.chargingVoltageV)
+        assertNull(record.packTemperatureC)
         assertTrue(record.scooterId.contentEquals(scooter.bytes))
 
         // The stored payload is the canonical record body and round-trips.
@@ -107,6 +112,81 @@ class EnvelopeDecoderTest {
         assertNull(decoded[0].odometerKm)
         assertNull(decoded[0].latitudeDeg)
         assertNull(decoded[0].longitudeDeg)
+        assertNull(decoded[0].batteryCurrentA)
+        assertNull(decoded[0].chargingCurrentA)
+        assertNull(decoded[0].chargingVoltageV)
+        assertNull(decoded[0].packTemperatureC)
+    }
+
+    @Test
+    fun `estimator fields in the payload are decoded onto the record`() {
+        val record = sampleWithFields(
+            11,
+            listOf(
+                // Protocol signs: battery current − while discharging,
+                // charger output >= 0 while charging.
+                SampleField(SampleFieldId.BATTERY_CURRENT, FieldValue.F64(-7.5)),
+                SampleField(SampleFieldId.CHARGING_CURRENT_A, FieldValue.F64(8.5)),
+                SampleField(SampleFieldId.CHARGING_VOLTAGE_V, FieldValue.F64(54.2)),
+                SampleField(SampleFieldId.PACK_TEMPERATURE_C, FieldValue.F64(29.0)),
+            ),
+        )
+
+        val decoded = EnvelopeDecoder.toSyncedRecord(record)
+        assertEquals(-7.5, decoded.batteryCurrentA!!, 0.0)
+        assertEquals(8.5, decoded.chargingCurrentA!!, 0.0)
+        assertEquals(54.2, decoded.chargingVoltageV!!, 0.0)
+        assertEquals(29.0, decoded.packTemperatureC!!, 0.0)
+        // ...and through a whole batch, not just the single-record mapping.
+        val batched = EnvelopeDecoder.decode(batch(listOf(record)))[0]
+        assertEquals(-7.5, batched.batteryCurrentA!!, 0.0)
+        assertEquals(29.0, batched.packTemperatureC!!, 0.0)
+    }
+
+    @Test
+    fun `an integer-encoded battery current is decoded too`() {
+        val record = sampleWithFields(
+            12,
+            listOf(
+                SampleField(SampleFieldId.BATTERY_CURRENT, FieldValue.I64(-6)),
+                SampleField(SampleFieldId.CHARGING_CURRENT_A, FieldValue.I64(4)),
+            ),
+        )
+        val decoded = EnvelopeDecoder.toSyncedRecord(record)
+        assertEquals(-6.0, decoded.batteryCurrentA!!, 0.0)
+        assertEquals(4.0, decoded.chargingCurrentA!!, 0.0)
+    }
+
+    @Test
+    fun `absent non-numeric and non-finite estimator fields stay null`() {
+        val record = sampleWithFields(
+            13,
+            listOf(
+                // A delta record that mentions the field only to clear it.
+                SampleField(SampleFieldId.BATTERY_CURRENT, FieldValue.Null),
+                // Wrong wire types are ignored, never coerced.
+                SampleField(SampleFieldId.CHARGING_CURRENT_A, FieldValue.Bool(true)),
+                SampleField(SampleFieldId.CHARGING_VOLTAGE_V, FieldValue.Str("58")),
+                // Non-finite values must not reach the ledger/estimator.
+                SampleField(SampleFieldId.PACK_TEMPERATURE_C, FieldValue.F64(Double.NaN)),
+            ),
+        )
+        val decoded = EnvelopeDecoder.toSyncedRecord(record)
+        assertNull(decoded.batteryCurrentA)
+        assertNull(decoded.chargingCurrentA)
+        assertNull(decoded.chargingVoltageV)
+        assertNull(decoded.packTemperatureC)
+
+        val infinite = sampleWithFields(
+            14,
+            listOf(
+                SampleField(
+                    SampleFieldId.BATTERY_CURRENT,
+                    FieldValue.F64(Double.POSITIVE_INFINITY),
+                ),
+            ),
+        )
+        assertNull(EnvelopeDecoder.toSyncedRecord(infinite).batteryCurrentA)
     }
 
     @Test

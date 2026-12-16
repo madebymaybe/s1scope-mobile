@@ -42,6 +42,15 @@ object EnvelopeDecoder {
             else -> null
         }
 
+        /**
+         * A numeric field like [number] but dropped when non-finite: a NaN /
+         * infinite current, voltage or temperature must never reach the
+         * ledger, where it would poison the estimator's sums (SQLite would
+         * store NaN as NULL anyway, but the in-memory record must be clean
+         * too). Absent / non-numeric fields stay null, as everywhere here.
+         */
+        fun finiteNumber(id: Int): Double? = number(id)?.takeIf { it.isFinite() }
+
         // GPS is a pair: a latitude without a usable longitude (or the
         // (0, 0) "no fix" default, or an out-of-range/non-finite value) is
         // stored as no location at all, never as half a point.
@@ -65,6 +74,14 @@ object EnvelopeDecoder {
             odometerKm = number(SampleFieldId.ODOMETER_KM),
             latitudeDeg = fix?.latitude,
             longitudeDeg = fix?.longitude,
+            // Coulomb-counting inputs (protocol fields 9/27/30/19). Signs are
+            // the protocol's: battery current positive while charging,
+            // negative while discharging; charger output >= 0 while charging.
+            // Absent on most delta records — the estimator forward-fills.
+            batteryCurrentA = finiteNumber(SampleFieldId.BATTERY_CURRENT),
+            chargingCurrentA = finiteNumber(SampleFieldId.CHARGING_CURRENT_A),
+            chargingVoltageV = finiteNumber(SampleFieldId.CHARGING_VOLTAGE_V),
+            packTemperatureC = finiteNumber(SampleFieldId.PACK_TEMPERATURE_C),
         )
     }
 }

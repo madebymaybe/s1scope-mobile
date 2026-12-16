@@ -26,4 +26,15 @@ class RideRepository(private val database: RideDatabase) {
 
     suspend fun openRides(): List<OpenRide> =
         withContext(Dispatchers.IO) { database.queryOpenRides() }
+
+    /**
+     * Full idempotent rebuild of every scooter's battery-health estimates
+     * from the synced stream (see `RideDatabase.rebuildBatteryHealthEstimates`).
+     */
+    suspend fun rebuildBatteryHealthEstimates(): Int =
+        withContext(Dispatchers.IO) { database.rebuildAllBatteryHealthEstimates() }
+
+    /** One scooter's stored battery-health estimates, newest first. */
+    suspend fun batteryHealthEstimates(scooterIdHex: String): List<BatteryHealthEstimate> =
+        withContext(Dispatchers.IO) { database.queryBatteryHealthEstimates(scooterIdHex) }
 }

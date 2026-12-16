@@ -104,6 +104,10 @@ class InMemorySyncStore(
                     odometerKm = it.odometerKm,
                     latitudeDeg = latitudeDeg,
                     longitudeDeg = longitudeDeg,
+                    batteryCurrentA = it.batteryCurrentA,
+                    chargingCurrentA = it.chargingCurrentA,
+                    chargingVoltageV = it.chargingVoltageV,
+                    packTemperatureC = it.packTemperatureC,
                 )
             }
 

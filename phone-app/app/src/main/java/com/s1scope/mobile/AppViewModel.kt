@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.s1scope.mobile.data.ApiResult
 import com.s1scope.mobile.data.AutoConnectDecision
+import com.s1scope.mobile.data.BatteryHealthEstimate
 import com.s1scope.mobile.data.AutoConnectInputs
 import com.s1scope.mobile.data.AutoConnectRules
 import com.s1scope.mobile.data.ConnectionSettings
@@ -58,6 +59,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -313,6 +316,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var syncedDetailTotalRecords by mutableIntStateOf(0)
         private set
 
+    /**
+     * Coulomb-counting battery estimates for the primary (most recently
+     * synced) scooter, newest first. Rebuilt idempotently from the synced
+     * stream on history load and after sync imports; distinct from the
+     * BMS-reported battery health shown on the telemetry screen.
+     */
+    var batteryHealthEstimates by mutableStateOf<List<BatteryHealthEstimate>>(emptyList())
+        private set
+
+    private var batteryHealthRefreshJob: Job? = null
+
+    /** Serialises rebuilds: history load and the post-import refresh must not race. */
+    private val batteryHealthRefreshMutex = Mutex()
+
     /** True when the record ceiling was reached before the whole backlog was read. */
     val syncedDetailTruncated: Boolean
         get() = syncedDetailLoadedRecords < syncedDetailTotalRecords
@@ -407,6 +424,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // as soon as the row is closed.
         viewModelScope.launch {
             controller.ridesChanged.collect { loadHistory() }
+        }
+
+        // A sync import can complete a charge session the history card should
+        // reflect without waiting for the user to reopen history. Imports
+        // arrive in bursts (backlog sync), so the rebuild is debounced: each
+        // new batch cancels the pending one and the full idempotent rebuild
+        // runs once things go quiet. Distinct from loadHistory (below), which
+        // rebuilds on every history load too.
+        viewModelScope.launch {
+            var lastStored = relayClient.status.value.recordsStored
+            relayClient.status.collect { status ->
+                if (status.recordsStored > lastStored) {
+                    lastStored = status.recordsStored
+                    scheduleBatteryHealthRefresh()
+                }
+            }
         }
 
         // Network-return resume for live LAN telemetry. Relay sync observes
@@ -945,7 +978,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             rideSummaries = rides.rides(packCapacityWh)
             syncedSummaries = syncRepository.summariesOnIo()
             syncGaps = syncRepository.gapsOnIo()
+            // Estimates are a pure function of the synced stream: rebuild
+            // them wholesale here so opening history always presents rows
+            // counted from everything synced so far (idempotent, no
+            // duplicates — see RideDatabase.rebuildBatteryHealthEstimates).
+            refreshBatteryHealthEstimates()
             historyLoading = false
+        }
+    }
+
+    /**
+     * Rebuilds battery estimates for every scooter, then loads the primary
+     * scooter's (the most recently synced one's, the first summary) rows for
+     * the history card. Also refreshes [syncedSummaries] so a post-import
+     * refresh cannot leave that list stale.
+     */
+    private suspend fun refreshBatteryHealthEstimates() {
+        batteryHealthRefreshMutex.withLock {
+            rides.rebuildBatteryHealthEstimates()
+            syncedSummaries = syncRepository.summariesOnIo()
+            val primary = syncedSummaries.firstOrNull()?.scooterIdHex
+            batteryHealthEstimates = primary?.let { rides.batteryHealthEstimates(it) }
+                ?: emptyList()
+        }
+    }
+
+    /** Debounced post-import rebuild; a burst of batches coalesces into one. */
+    private fun scheduleBatteryHealthRefresh() {
+        batteryHealthRefreshJob?.cancel()
+        batteryHealthRefreshJob = viewModelScope.launch {
+            delay(BATTERY_HEALTH_REFRESH_DEBOUNCE_MS)
+            refreshBatteryHealthEstimates()
         }
     }
 
@@ -1038,5 +1101,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         /** Enough for five digits and two decimals, e.g. "1170.25". */
         const val MAX_PACK_CAPACITY_INPUT = 8
+
+        /** Quiet window after a sync import before estimates are rebuilt. */
+        const val BATTERY_HEALTH_REFRESH_DEBOUNCE_MS: Long = 1_500L
     }
 }
