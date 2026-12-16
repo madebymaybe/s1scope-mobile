@@ -84,18 +84,28 @@ data class LiveTelemetryState(
      * The receive age must be inside the freshness window. When [sentAtMillis]
      * is sane (see [isSentAtSane]) the sending age must be inside the window
      * too — a frame that was already old when it arrived (or that has aged
-     * out since) is stale however recently it was received. A sane sending
-     * time slightly in the future (ordinary clock skew) has a negative age
-     * and is fresh, never stale. An insane sending time is ignored and the
-     * receive age alone governs.
+     * out since) is stale however recently it was received. An insane sending
+     * time is ignored and the receive age alone governs.
+     *
+     * Negative ages are clamped to zero (fresh), never stale. Two ordinary
+     * cases produce them: the UI tick judging this sample can be slightly
+     * *before* [receivedAtMillis] (the frame landed after the last tick;
+     * the old `0..WINDOW` receive bound read that one frame as stale and
+     * blinked the home card), and a sane [sentAtMillis] slightly in the
+     * future is ordinary scooter/phone clock skew. The documented sanity
+     * bounds are preserved unchanged: [isSentAtSane] still requires
+     * `sent_at` within [LIVE_TELEMETRY_SENT_AT_FUTURE_TOLERANCE_MS] ahead
+     * of and [LIVE_TELEMETRY_SENT_AT_PAST_SANITY_MS] behind the receive
+     * time, and a genuinely old sane sending time still fails here — the
+     * clamp only ever *forgives* timestamps ahead of the judging tick,
+     * and expiry stays at the absolute [freshnessDeadlineMillis].
      */
     fun isFreshAt(nowMillis: Long): Boolean {
-        val receivedAgeMillis = nowMillis - receivedAtMillis
-        if (receivedAgeMillis !in 0..LIVE_TELEMETRY_FRESHNESS_WINDOW_MS) return false
+        val receivedAgeMillis = (nowMillis - receivedAtMillis).coerceAtLeast(0L)
+        if (receivedAgeMillis > LIVE_TELEMETRY_FRESHNESS_WINDOW_MS) return false
         if (!isSentAtSane()) return true
-        val sentAgeMillis = nowMillis - sentAtMillis
-        return sentAgeMillis <= LIVE_TELEMETRY_FRESHNESS_WINDOW_MS &&
-            sentAgeMillis >= -LIVE_TELEMETRY_SENT_AT_FUTURE_TOLERANCE_MS
+        val sentAgeMillis = (nowMillis - sentAtMillis).coerceAtLeast(0L)
+        return sentAgeMillis <= LIVE_TELEMETRY_FRESHNESS_WINDOW_MS
     }
 
     /**

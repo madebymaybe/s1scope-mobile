@@ -93,10 +93,25 @@ fun TelemetryScreen(
             delay(waitMs)
             nowMillis = System.currentTimeMillis()
         }
+        // The tick above is only refreshed by the effect *after* this
+        // composition, so a poll/frame that landed after the last tick
+        // would be judged against an older now for one frame (the
+        // ~25ms pill flicker on every poll). Judge this composition
+        // against a now that is never older than the samples it carries
+        // — derived in-composition from the sample times themselves, no
+        // tick loop. The scooter's sent_at is excluded on purpose (its
+        // clock skew must not age out the receive window; see
+        // effectiveFreshnessNowMillis); the freshness functions also
+        // clamp negative ages, so this and those agree.
+        val effectiveNowMillis = effectiveFreshnessNowMillis(
+            nowMillis = nowMillis,
+            lastPollAtMillis = lastPollAt,
+            liveReceivedAtMillis = liveTelemetry?.receivedAtMillis,
+        )
         val displayedTelemetry = selectDisplayedTelemetry(
             lanState = viewModel.scooterState,
             lanLastPollAtMillis = lastPollAt,
-            nowMillis = nowMillis,
+            nowMillis = effectiveNowMillis,
             liveTelemetry = liveTelemetry,
             lastPollFailed = viewModel.lastPollFailed,
         )
@@ -112,7 +127,7 @@ fun TelemetryScreen(
             // (the visible flicker/jump); with keys each card keeps its
             // identity and only its content recomposes.
             item(key = "connection") {
-                ConnectionCard(viewModel, displayedTelemetry, nowMillis)
+                ConnectionCard(viewModel, displayedTelemetry, effectiveNowMillis)
             }
             // No idle ride card: the scooter caches rides driven while the
             // phone is away, so an active local ride is the only state that
@@ -204,7 +219,7 @@ private fun ConnectionCard(
     // last-known values, instead of a scary LAN error. The LAN-freshness
     // inputs deliberately still describe the LAN sample, never the
     // live-stream one standing in for it on screen.
-    val presentation = telemetryConnectionPresentation(
+    val candidatePresentation = telemetryConnectionPresentation(
         isLanConnected = viewModel.isConnected,
         isAutoConnecting = viewModel.isAutoConnecting,
         lastPollFailed = viewModel.lastPollFailed,
@@ -218,10 +233,39 @@ private fun ConnectionCard(
         hasFreshLiveStream = displayedTelemetry.source == DisplayedTelemetrySource.LIVE_STREAM,
         liveStreamTransportKind = displayedTelemetry.liveTelemetry?.transportKind,
     )
-    // Throttled diagnostics: keyed on the *presented* label/tone only, so
-    // this fires once per genuine presentation change (plus once on first
-    // composition), never per poll/tick/batch. Future log exports can
-    // prove the pill stopped blinking by counting these lines.
+    // Presentation hysteresis (ConnectionPresentationTracker): a candidate
+    // that differs from what's on screen is held for
+    // CONNECTION_PRESENTATION_HYSTERESIS_MS before it may flip the pill,
+    // unless it is terminal (error tone). The freshness clamps remove
+    // the known one-frame race at its source; this absorbs any remaining
+    // single-frame candidate so it can neither blink the pill nor reach
+    // the TelemetryUi log below. The effect re-feeds the candidate after
+    // the delay (a changed candidate cancels and restarts it, which also
+    // resets the tracker's pending clock); the loop guards clock/handle
+    // jitter landing a millisecond shy of the threshold.
+    val presentationTracker = remember { ConnectionPresentationTracker() }
+    var presentedPresentation by remember {
+        mutableStateOf<TelemetryConnectionPresentation?>(null)
+    }
+    LaunchedEffect(candidatePresentation, nowMillis) {
+        presentedPresentation = presentationTracker.update(
+            candidatePresentation,
+            maxOf(nowMillis, System.currentTimeMillis()),
+        )
+        while (presentationTracker.pendingCandidate() != null) {
+            delay(CONNECTION_PRESENTATION_HYSTERESIS_MS)
+            presentedPresentation = presentationTracker.update(
+                candidatePresentation,
+                System.currentTimeMillis(),
+            )
+        }
+    }
+    val presentation = presentedPresentation ?: candidatePresentation
+    // Throttled diagnostics: keyed on the *presented* (post-hysteresis)
+    // label/tone only, so this fires once per genuine presentation change
+    // (plus once on first composition), never per poll/tick/batch or
+    // single-frame candidate. Future log exports can prove the pill
+    // stopped blinking by counting these lines.
     LaunchedEffect(presentation.label, presentation.tone) {
         AppLog.i(
             TAG_TELEMETRY_UI,

@@ -85,6 +85,17 @@ const val LIVE_TELEMETRY_GRACE_MS: Long = 20_000L
  * failed beat must not flip the presented state (see
  * [LIVE_TELEMETRY_GRACE_MS]). The parameter is retained so callers/tests
  * keep passing the controller's flag explicitly; age bounds staleness.
+ *
+ * A negative age is clamped to zero (fresh), never stale: the UI tick
+ * ([nowMillis]) is only refreshed by an effect *after* the composition in
+ * which a just-landed poll first appears, so for one frame the tick can be
+ * slightly *before* [lastPollAtMillis] — the poll landed after the last
+ * tick, on the same phone clock. The old `0..GRACE` lower bound read that
+ * one frame as stale and flipped the pill to the waiting label and back
+ * (~25ms later, when the effect bumped the tick) on every such poll.
+ * Genuine staleness is unaffected: ages past the grace window still expire,
+ * at the absolute deadline `polledAt + GRACE` (see
+ * [staleTransitionDelayMillis], which schedules from absolute times).
  */
 fun hasFreshLiveSample(
     hasScooterSample: Boolean,
@@ -94,8 +105,35 @@ fun hasFreshLiveSample(
 ): Boolean {
     if (!hasScooterSample) return false
     val polledAt = lastPollAtMillis ?: return false
-    return nowMillis - polledAt in 0..LIVE_TELEMETRY_GRACE_MS
+    val ageMillis = (nowMillis - polledAt).coerceAtLeast(0L)
+    return ageMillis <= LIVE_TELEMETRY_GRACE_MS
 }
+
+/**
+ * The freshness "now" a single composition must judge samples against:
+ * never older than the newest sample it is about to judge.
+ *
+ * The tick state is refreshed in a `LaunchedEffect` after composition
+ * (see TelemetryScreen), so when a poll or a live frame lands, the first
+ * composition carrying it can still hold an older tick. Deriving the
+ * effective now as `max(tick, lastPollAt, liveReceivedAt)` removes that
+ * one-frame race at the source — in the same composition, with no 1s
+ * tick loop. The live sample's `sent_at` is deliberately *not* a
+ * candidate: it is the scooter's clock, and its ordinary skew (up to
+ * [com.s1scope.mobile.data.sync.LIVE_TELEMETRY_SENT_AT_FUTURE_TOLERANCE_MS]
+ * ahead) would push the effective now far enough ahead to falsely age
+ * out the receive window; [LiveTelemetryState.isFreshAt] clamps its
+ * negative sent age instead. Pure so the derivation is unit-testable.
+ */
+fun effectiveFreshnessNowMillis(
+    nowMillis: Long,
+    lastPollAtMillis: Long?,
+    liveReceivedAtMillis: Long?,
+): Long = maxOf(
+    nowMillis,
+    lastPollAtMillis ?: Long.MIN_VALUE,
+    liveReceivedAtMillis ?: Long.MIN_VALUE,
+)
 
 /**
  * Milliseconds to wait from [nowMillis] until the sample polled at
@@ -104,6 +142,12 @@ fun hasFreshLiveSample(
  * sleeps for this long in a single `delay` instead of ticking every
  * second: the +1 ensures the wake lands strictly past the inclusive
  * freshness boundary. Pure so the scheduling is unit-testable.
+ *
+ * Scheduling is in absolute time, so a poll timestamped slightly ahead
+ * of [nowMillis] (landed after the last UI tick; see [hasFreshLiveSample])
+ * simply wakes at its absolute `polledAt + grace` deadline — the delay is
+ * then longer than the grace window by exactly the tick lag, and the
+ * sample still expires at the same instant.
  */
 fun staleTransitionDelayMillis(
     lastPollAtMillis: Long?,
@@ -335,6 +379,90 @@ data class TelemetryConnectionPresentation(
     val detail: String? = null,
     val tone: TelemetryConnectionTone = TelemetryConnectionTone.INFO,
 )
+
+/**
+ * How long a new connection-pill candidate must persist before it is
+ * presented, unless it is terminal ([TelemetryConnectionTone.ERROR]).
+ * Belt-and-braces behind the freshness clamps (see [hasFreshLiveSample]
+ * and `LiveTelemetryState.isFreshAt`): anything that still produces a
+ * one-frame candidate — a transient status string, a transport beat —
+ * must not flip the pill (or log a TelemetryUi presentation line) for a
+ * single frame and back. ~500ms is far longer than the ~25ms one-frame
+ * races in the field logs and far shorter than any state a user needs
+ * to react to.
+ */
+const val CONNECTION_PRESENTATION_HYSTERESIS_MS: Long = 500L
+
+/**
+ * Stateful hysteresis for the connection pill: the *presented*
+ * presentation only changes to a new candidate once that candidate has
+ * persisted for [CONNECTION_PRESENTATION_HYSTERESIS_MS], or immediately
+ * when the candidate is terminal (error tone) or the first candidate
+ * ever seen. A candidate that reverts to the presented one clears the
+ * pending state, so a single-frame flip never reaches the screen or the
+ * TelemetryUi change log.
+ *
+ * Pure and clock-fed ([update] takes `nowMillis`) so the transition
+ * sequence is unit-testable on the JVM without Compose or coroutines;
+ * the card drives it from a `LaunchedEffect` that re-feeds the candidate
+ * after the hysteresis delay. Mirrors [PresentedTransportTracker].
+ */
+class ConnectionPresentationTracker {
+    private var presented: TelemetryConnectionPresentation? = null
+    private var pendingCandidate: TelemetryConnectionPresentation? = null
+    private var pendingSinceMillis: Long = 0L
+
+    /**
+     * Fold [candidate] (judged at [nowMillis]) into the tracker and
+     * return what may be presented now.
+     */
+    @Synchronized
+    fun update(
+        candidate: TelemetryConnectionPresentation,
+        nowMillis: Long,
+    ): TelemetryConnectionPresentation {
+        val current = presented
+        if (current == null || candidate.tone == TelemetryConnectionTone.ERROR) {
+            // First ever candidate, or a terminal state: present now.
+            presented = candidate
+            pendingCandidate = null
+            return candidate
+        }
+        if (candidate == current) {
+            pendingCandidate = null
+            return current
+        }
+        if (pendingCandidate != candidate) {
+            // New (or changed) pending candidate: its persistence clock
+            // starts now; keep presenting the current state meanwhile.
+            pendingCandidate = candidate
+            pendingSinceMillis = nowMillis
+            return current
+        }
+        val pendingForMillis = nowMillis - pendingSinceMillis
+        if (pendingForMillis >= CONNECTION_PRESENTATION_HYSTERESIS_MS) {
+            presented = candidate
+            pendingCandidate = null
+            return candidate
+        }
+        return current
+    }
+
+    /** The candidate currently being held back, or null when none is pending. */
+    @Synchronized
+    fun pendingCandidate(): TelemetryConnectionPresentation? = pendingCandidate
+
+    /** The presentation currently allowed on screen, or null before the first. */
+    @Synchronized
+    fun current(): TelemetryConnectionPresentation? = presented
+
+    @Synchronized
+    fun reset() {
+        presented = null
+        pendingCandidate = null
+        pendingSinceMillis = 0L
+    }
+}
 
 /**
  * Connection-card state for the telemetry (home) screen.

@@ -186,6 +186,90 @@ class LiveTelemetryPresentationTest {
         assertTrue(sample.isFreshAt(NOW_MILLIS))
     }
 
+    // --- sample landing after the UI tick (negative age) ---------------------
+    //
+    // Same one-frame race as the LAN poll: the tick is refreshed by an
+    // effect after the composition that first carries a just-received
+    // frame, so that frame was judged against a now before its
+    // received_at and read stale (0..window lower bound) for one frame.
+
+    @Test
+    fun `live sample received after the UI tick is fresh at that tick`() {
+        val sample = live(
+            sentAtMillis = NOW_MILLIS - 500,
+            receivedAtMillis = NOW_MILLIS + 25,
+        )
+
+        assertTrue(sample.isFreshAt(NOW_MILLIS))
+        // And the selector shows it (never a one-frame NONE/last-known).
+        val displayed = select(nowMillis = NOW_MILLIS, liveTelemetry = sample)
+        assertEquals(DisplayedTelemetrySource.LIVE_STREAM, displayed.source)
+    }
+
+    @Test
+    fun `simulated relay-live tick sequence does not blink the source`() {
+        // Frame 1: frame received, tick not yet bumped. Frame 2: tick
+        // bumped. Frame 3: tick at the window boundary. Frame 4: expired
+        // — exactly one transition, to last-known LAN.
+        val sample = live(
+            sentAtMillis = NOW_MILLIS,
+            receivedAtMillis = NOW_MILLIS + 25,
+        )
+        val sources = listOf(
+            NOW_MILLIS,
+            NOW_MILLIS + 50,
+            sample.freshnessDeadlineMillis(),
+            sample.freshnessDeadlineMillis() + 1,
+        ).map { select(nowMillis = it, liveTelemetry = sample).source }
+
+        assertEquals(
+            listOf(
+                DisplayedTelemetrySource.LIVE_STREAM,
+                DisplayedTelemetrySource.LIVE_STREAM,
+                DisplayedTelemetrySource.LIVE_STREAM,
+                DisplayedTelemetrySource.LAN_LAST_KNOWN,
+            ),
+            sources,
+        )
+    }
+
+    @Test
+    fun `sane sent_at ahead of the tick stays fresh while insane sent_at still falls back to receipt`() {
+        // Sane vs receipt (within the 60s future tolerance): even when the
+        // judging tick sits far before that sent_at, the clamped sent age
+        // is fresh — the sanity gate is against received_at, unchanged.
+        val skewed = live(
+            sentAtMillis = NOW_MILLIS + 50_000,
+            receivedAtMillis = NOW_MILLIS,
+        )
+        assertTrue(skewed.isSentAtSane())
+        assertTrue(skewed.isFreshAt(NOW_MILLIS - 20_000))
+
+        // Insane sent_at (a day ahead): still ignored, receipt governs —
+        // including a receipt that landed after the judging tick.
+        val insane = live(
+            sentAtMillis = NOW_MILLIS + 86_400_000,
+            receivedAtMillis = NOW_MILLIS + 25,
+        )
+        assertFalse(insane.isSentAtSane())
+        assertTrue(insane.isFreshAt(NOW_MILLIS))
+        assertFalse(insane.isFreshAt(NOW_MILLIS + LIVE_TELEMETRY_FRESHNESS_WINDOW_MS + 26))
+    }
+
+    @Test
+    fun `negative receive age does not extend freshness past the absolute deadline`() {
+        // Received 25ms after the tick, sent at the tick: the deadline is
+        // the earlier sent+window instant, clamped ages notwithstanding.
+        val sample = live(
+            sentAtMillis = NOW_MILLIS,
+            receivedAtMillis = NOW_MILLIS + 25,
+        )
+
+        assertEquals(NOW_MILLIS + LIVE_TELEMETRY_FRESHNESS_WINDOW_MS, sample.freshnessDeadlineMillis())
+        assertTrue(sample.isFreshAt(NOW_MILLIS + LIVE_TELEMETRY_FRESHNESS_WINDOW_MS))
+        assertFalse(sample.isFreshAt(NOW_MILLIS + LIVE_TELEMETRY_FRESHNESS_WINDOW_MS + 1))
+    }
+
     @Test
     fun `freshness transition wake lands at the live deadline`() {
         // Received 5s ago, sent 5s ago (sane): wake when the 15s window

@@ -460,6 +460,149 @@ class SyncStatusPresentationTest {
 
     // --- freshness transition scheduling (single-delay tick) ----------------
 
+    // --- poll landing after the UI tick (negative age) -----------------------
+    //
+    // The filed flicker: the tick state is refreshed by a LaunchedEffect
+    // *after* the composition in which a just-landed poll first appears,
+    // so that one frame judged the poll against a now slightly *before*
+    // lastPollAt. The old `0..GRACE` bound read it as stale ("Local sync
+    // connected · waiting for live data") and the effect's tick bump flipped
+    // it back ("Connected · vehicle asleep") ~25ms later, every poll.
+
+    @Test
+    fun `poll landing after the UI tick stays fresh`() {
+        // Tick 25ms (then a full 5s) before the poll timestamp: a poll
+        // that landed after the last tick, on the same phone clock.
+        assertTrue(
+            hasFreshLiveSample(
+                hasScooterSample = true,
+                lastPollAtMillis = NOW_MILLIS + 25L,
+                nowMillis = NOW_MILLIS,
+                lastPollFailed = false,
+            )
+        )
+        assertTrue(
+            hasFreshLiveSample(
+                hasScooterSample = true,
+                lastPollAtMillis = NOW_MILLIS + 5_000L,
+                nowMillis = NOW_MILLIS,
+                lastPollFailed = true,
+            )
+        )
+    }
+
+    @Test
+    fun `simulated poll-after-tick sequence does not flip the pill`() {
+        // Vehicle asleep on LAN with local sync up: the exact field state.
+        // Frame 1: poll lands, tick not yet bumped (now < polledAt).
+        // Frame 2: the tick effect has bumped now past the poll.
+        fun frame(nowMillis: Long) = telemetry(
+            isLanConnected = true,
+            telemetryStatus = "vehicle_asleep",
+            syncStatus = localSyncing,
+            hasScooterSample = true,
+            lastPollAtMillis = NOW_MILLIS + 25L,
+            nowMillis = nowMillis,
+        )
+
+        val first = frame(NOW_MILLIS)
+        val second = frame(NOW_MILLIS + 50L)
+
+        assertEquals("Connected · vehicle asleep", first.label)
+        assertEquals(first.label, second.label)
+        assertEquals(first.tone, second.tone)
+        assertEquals(first, second)
+    }
+
+    @Test
+    fun `genuinely stale sample transitions exactly once at the grace boundary`() {
+        // Feeding the presentation frame-by-frame across the boundary:
+        // fresh (including straight after a poll-after-tick frame), then
+        // one single transition to the waiting label — never back and forth.
+        val polledAt = NOW_MILLIS + 25L
+        fun frame(nowMillis: Long) = telemetry(
+            isLanConnected = true,
+            telemetryStatus = "vehicle_asleep",
+            syncStatus = localSyncing,
+            hasScooterSample = true,
+            lastPollAtMillis = polledAt,
+            nowMillis = nowMillis,
+        )
+
+        val labels = listOf(
+            frame(NOW_MILLIS).label, // tick before the poll landed
+            frame(polledAt).label, // tick bumped to the poll
+            frame(polledAt + LIVE_TELEMETRY_GRACE_MS).label, // inclusive boundary
+            frame(polledAt + LIVE_TELEMETRY_GRACE_MS + 1L).label, // expired
+            frame(polledAt + LIVE_TELEMETRY_GRACE_MS + 5_000L).label, // stays expired
+        )
+
+        assertEquals(
+            listOf(
+                "Connected · vehicle asleep",
+                "Connected · vehicle asleep",
+                "Connected · vehicle asleep",
+                "Local sync connected · waiting for live data",
+                "Local sync connected · waiting for live data",
+            ),
+            labels,
+        )
+        val transitions = labels.zipWithNext().count { (a, b) -> a != b }
+        assertEquals(1, transitions)
+    }
+
+    @Test
+    fun `effective freshness now is never older than the samples judged`() {
+        // Poll landed after the tick: now follows the poll.
+        assertEquals(
+            NOW_MILLIS + 25L,
+            effectiveFreshnessNowMillis(
+                nowMillis = NOW_MILLIS,
+                lastPollAtMillis = NOW_MILLIS + 25L,
+                liveReceivedAtMillis = NOW_MILLIS - 1_000L,
+            ),
+        )
+        // Live frame received after the tick: now follows the receipt.
+        assertEquals(
+            NOW_MILLIS + 40L,
+            effectiveFreshnessNowMillis(
+                nowMillis = NOW_MILLIS,
+                lastPollAtMillis = NOW_MILLIS - 2_000L,
+                liveReceivedAtMillis = NOW_MILLIS + 40L,
+            ),
+        )
+        // Tick already newest (incl. the steady polling case): unchanged.
+        assertEquals(
+            NOW_MILLIS,
+            effectiveFreshnessNowMillis(
+                nowMillis = NOW_MILLIS,
+                lastPollAtMillis = NOW_MILLIS - 1_000L,
+                liveReceivedAtMillis = NOW_MILLIS - 500L,
+            ),
+        )
+        assertEquals(
+            NOW_MILLIS,
+            effectiveFreshnessNowMillis(
+                nowMillis = NOW_MILLIS,
+                lastPollAtMillis = null,
+                liveReceivedAtMillis = null,
+            ),
+        )
+    }
+
+    @Test
+    fun `stale transition delay for a poll ahead of the tick wakes at its absolute deadline`() {
+        // PolledAt 25ms ahead of the tick: the wake is grace + lag + 1ms
+        // from the tick, i.e. still polledAt + grace + 1 in absolute time.
+        assertEquals(
+            LIVE_TELEMETRY_GRACE_MS + 25L + 1L,
+            staleTransitionDelayMillis(
+                lastPollAtMillis = NOW_MILLIS + 25L,
+                nowMillis = NOW_MILLIS,
+            ),
+        )
+    }
+
     @Test
     fun `stale transition delay schedules one wake at the grace boundary`() {
         // Polled 5s ago: wake when the 20s grace expires (+1ms past the
@@ -600,6 +743,131 @@ class SyncStatusPresentationTest {
             ),
         )
         assertEquals("Away · relay reconnecting", relayPresented.label)
+    }
+
+    // --- connection-pill hysteresis ------------------------------------------
+    //
+    // Belt-and-braces behind the freshness clamps: a candidate that
+    // differs from the presented pill must persist ~500ms (or be a
+    // terminal error) before it may be presented, so a single-frame
+    // candidate can never flip the pill or the TelemetryUi log.
+
+    private val asleepPresentation = TelemetryConnectionPresentation(
+        label = "Connected · vehicle asleep",
+        tone = TelemetryConnectionTone.WARNING,
+    )
+    private val waitingPresentation = TelemetryConnectionPresentation(
+        label = "Local sync connected · waiting for live data",
+        detail = "Local sync is connected, but live telemetry has not arrived yet.",
+        tone = TelemetryConnectionTone.INFO,
+    )
+    private val streamingPresentation = TelemetryConnectionPresentation(
+        label = "Connected · streaming",
+        tone = TelemetryConnectionTone.SUCCESS,
+    )
+    private val errorPresentation = TelemetryConnectionPresentation(
+        label = "Reconnecting…",
+        tone = TelemetryConnectionTone.ERROR,
+    )
+
+    @Test
+    fun `hysteresis presents the first candidate immediately`() {
+        val tracker = ConnectionPresentationTracker()
+
+        assertEquals(
+            asleepPresentation,
+            tracker.update(asleepPresentation, NOW_MILLIS),
+        )
+        assertNull(tracker.pendingCandidate())
+        assertEquals(asleepPresentation, tracker.current())
+    }
+
+    @Test
+    fun `hysteresis swallows a single-frame candidate without presenting it`() {
+        val tracker = ConnectionPresentationTracker()
+        tracker.update(asleepPresentation, NOW_MILLIS)
+
+        // The filed ~25ms flip to the waiting label and straight back.
+        assertEquals(
+            asleepPresentation,
+            tracker.update(waitingPresentation, NOW_MILLIS + 25L),
+        )
+        assertEquals(waitingPresentation, tracker.pendingCandidate())
+        assertEquals(
+            asleepPresentation,
+            tracker.update(asleepPresentation, NOW_MILLIS + 50L),
+        )
+        assertNull(tracker.pendingCandidate())
+        assertEquals(asleepPresentation, tracker.current())
+    }
+
+    @Test
+    fun `hysteresis presents a persistent candidate only after the hold`() {
+        val tracker = ConnectionPresentationTracker()
+        tracker.update(asleepPresentation, NOW_MILLIS)
+
+        assertEquals(
+            asleepPresentation,
+            tracker.update(waitingPresentation, NOW_MILLIS + 100L),
+        )
+        assertEquals(
+            asleepPresentation,
+            tracker.update(
+                waitingPresentation,
+                NOW_MILLIS + 100L + CONNECTION_PRESENTATION_HYSTERESIS_MS - 1L,
+            ),
+        )
+        assertEquals(
+            waitingPresentation,
+            tracker.update(
+                waitingPresentation,
+                NOW_MILLIS + 100L + CONNECTION_PRESENTATION_HYSTERESIS_MS,
+            ),
+        )
+        assertNull(tracker.pendingCandidate())
+        assertEquals(waitingPresentation, tracker.current())
+    }
+
+    @Test
+    fun `hysteresis restarts the hold when the pending candidate changes`() {
+        val tracker = ConnectionPresentationTracker()
+        tracker.update(asleepPresentation, NOW_MILLIS)
+        tracker.update(waitingPresentation, NOW_MILLIS + 100L)
+
+        // A different candidate replaces the pending one: its own clock
+        // starts, so the elapsed time against the first does not count.
+        assertEquals(
+            asleepPresentation,
+            tracker.update(streamingPresentation, NOW_MILLIS + 400L),
+        )
+        assertEquals(
+            asleepPresentation,
+            tracker.update(
+                streamingPresentation,
+                NOW_MILLIS + 100L + CONNECTION_PRESENTATION_HYSTERESIS_MS,
+            ),
+        )
+        assertEquals(
+            streamingPresentation,
+            tracker.update(
+                streamingPresentation,
+                NOW_MILLIS + 400L + CONNECTION_PRESENTATION_HYSTERESIS_MS,
+            ),
+        )
+    }
+
+    @Test
+    fun `hysteresis presents a terminal error candidate immediately`() {
+        val tracker = ConnectionPresentationTracker()
+        tracker.update(asleepPresentation, NOW_MILLIS)
+        tracker.update(waitingPresentation, NOW_MILLIS + 100L)
+
+        assertEquals(
+            errorPresentation,
+            tracker.update(errorPresentation, NOW_MILLIS + 110L),
+        )
+        assertNull(tracker.pendingCandidate())
+        assertEquals(errorPresentation, tracker.current())
     }
 
     private companion object {

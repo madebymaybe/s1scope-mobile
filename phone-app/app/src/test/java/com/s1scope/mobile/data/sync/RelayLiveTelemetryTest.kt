@@ -130,6 +130,41 @@ class RelayLiveTelemetryTest {
     }
 
     @Test(timeout = 15_000)
+    fun `sent_at slightly ahead of the phone clock is published as fresh`() = runBlocking {
+        val store = InMemorySyncStore()
+        // Scooter clock 5s ahead of the phone: ordinary skew within the
+        // sanity tolerance, so the frame is live on receipt, not stale.
+        val (client, connection) = runLiveSession(
+            store,
+            listOf(liveFrame(sentAtMillis = NOW_MILLIS + 5_000)),
+        )
+
+        assertEquals(NOW_MILLIS + 5_000, client.latestLiveState.value?.sentAtMillis)
+        assertEquals(1L, client.status.value.liveFramesReceived)
+        assertEquals(0L, client.status.value.liveStaleIgnored)
+        assertNoStoreNoAck(store, client, connection)
+        Unit
+    }
+
+    @Test(timeout = 15_000)
+    fun `insane far-future sent_at still publishes on the receive time`() = runBlocking {
+        val store = InMemorySyncStore()
+        // A day ahead: outside the sanity bounds, so sent_at is ignored
+        // for freshness and the receive time alone governs — the frame
+        // is fresh on arrival, neither stale-ignored nor blocked.
+        val (client, connection) = runLiveSession(
+            store,
+            listOf(liveFrame(sentAtMillis = NOW_MILLIS + 86_400_000)),
+        )
+
+        assertEquals(NOW_MILLIS + 86_400_000, client.latestLiveState.value?.sentAtMillis)
+        assertEquals(1L, client.status.value.liveFramesReceived)
+        assertEquals(0L, client.status.value.liveStaleIgnored)
+        assertNoStoreNoAck(store, client, connection)
+        Unit
+    }
+
+    @Test(timeout = 15_000)
     fun `out of order older live frame does not replace the newer sample`() = runBlocking {
         val store = InMemorySyncStore()
         val (client, connection) = runLiveSession(
