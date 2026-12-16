@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -34,14 +35,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.ScooterLocationUri
 import com.s1scope.mobile.data.ScooterState
+import com.s1scope.mobile.log.AppLog
 import kotlinx.coroutines.delay
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,7 +78,12 @@ fun TelemetryScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item { ConnectionCard(viewModel) }
+            // Stable keys: a new ScooterState lands every ~2s poll, and the
+            // "Updated" tick lands in between. Without keys LazyColumn
+            // re-measures/re-lays items by position on every such change
+            // (the visible flicker/jump); with keys each card keeps its
+            // identity and only its content recomposes.
+            item(key = "connection") { ConnectionCard(viewModel) }
             // No idle ride card: the scooter caches rides driven while the
             // phone is away, so an active local ride is the only state that
             // needs a card (see rideStatusPresentation).
@@ -84,7 +92,7 @@ fun TelemetryScreen(
                 sampleCount = viewModel.rideSampleCount,
                 distanceKm = viewModel.rideDistanceKm,
             )?.let { presentation ->
-                item {
+                item(key = "ride") {
                     RideCard(
                         presentation = presentation,
                         onStopRide = { viewModel.stopRide() },
@@ -92,7 +100,7 @@ fun TelemetryScreen(
                 }
             }
             if (state == null) {
-                item {
+                item(key = "waiting") {
                     SectionCard("Waiting") {
                         Text(
                             "Waiting for scooter data… Live values appear here as " +
@@ -104,13 +112,32 @@ fun TelemetryScreen(
                     }
                 }
             } else {
-                item { OverviewCard(state) }
-                item { LocationCard(state) }
-                item { SectionCard("Battery") { SignalList(batteryItems(state)) } }
-                item { SectionCard("Charging") { SignalList(chargingItems(state)) } }
-                item { SectionCard("Temperatures") { SignalList(temperatureItems(state)) } }
-                item { SectionCard("Vehicle") { SignalList(vehicleItems(state)) } }
-                item { SectionCard("Ride link") { SignalList(linkItems(state)) } }
+                // remember(state): between polls (e.g. a freshness-only
+                // recomposition, or the Updated-time text changing) the
+                // state instance is unchanged and the row lists are not
+                // rebuilt/relaid out; on a new poll they rebuild once.
+                item(key = "overview") { OverviewCard(state) }
+                item(key = "location") { LocationCard(state) }
+                item(key = "battery") {
+                    val rows = remember(state) { batteryItems(state) }
+                    SectionCard("Battery") { SignalList(rows) }
+                }
+                item(key = "charging") {
+                    val rows = remember(state) { chargingItems(state) }
+                    SectionCard("Charging") { SignalList(rows) }
+                }
+                item(key = "temperatures") {
+                    val rows = remember(state) { temperatureItems(state) }
+                    SectionCard("Temperatures") { SignalList(rows) }
+                }
+                item(key = "vehicle") {
+                    val rows = remember(state) { vehicleItems(state) }
+                    SectionCard("Vehicle") { SignalList(rows) }
+                }
+                item(key = "link") {
+                    val rows = remember(state) { linkItems(state) }
+                    SectionCard("Ride link") { SignalList(rows) }
+                }
             }
         }
     }
@@ -119,20 +146,28 @@ fun TelemetryScreen(
 @Composable
 private fun ConnectionCard(viewModel: AppViewModel) {
     val state = viewModel.scooterState
-    val syncStatus by viewModel.syncStatus.collectAsState()
-    // Freshness is evaluated against the clock, so tick (only while a
-    // sample could still age out of the freshness window) to let a stale
-    // "streaming" label drop to the waiting state even when nothing else
-    // recomposes. A new poll restarts the effect with its timestamp.
+    // Counter-free, distinct-until-changed inputs (see
+    // AppViewModel.connectionSyncStatus): sync batch counters and
+    // attempt-endpoint churn must not recompose this card several times a
+    // second, nor alternate the endpoint text it shows.
+    val connectionSync by viewModel.connectionSyncStatus.collectAsState()
+    val syncStatus = connectionSync.toSyncStatus()
+    // Freshness transitions exactly once, at the grace boundary: sleep in
+    // a single delay until the last successful poll ages out (see
+    // staleTransitionDelayMillis) instead of ticking nowMillis every
+    // second. The old 1s loop, restarted by every ~2s poll, recomposed
+    // this card (and re-laid its rows) on every tick and on every poll —
+    // the flicker that lined up with the "Updated:" time changing. A poll
+    // failure does not move lastPollAt, so it neither restarts this delay
+    // nor flips the label inside the grace window; a new success restarts
+    // it with the new timestamp.
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
     val lastPollAt = viewModel.lastPollAt
     LaunchedEffect(lastPollAt) {
-        val polledAt = lastPollAt ?: return@LaunchedEffect
-        while (true) {
-            nowMillis = System.currentTimeMillis()
-            if (nowMillis - polledAt > LIVE_TELEMETRY_MAX_AGE_MS) break
-            delay(1_000L)
-        }
+        val waitMs = staleTransitionDelayMillis(lastPollAt, System.currentTimeMillis())
+            ?: return@LaunchedEffect
+        delay(waitMs)
+        nowMillis = System.currentTimeMillis()
     }
     // Pure presentation (SyncStatusPresentation): LAN-live keeps the historic
     // labels (only with a fresh live sample); away from the scooter network
@@ -148,17 +183,32 @@ private fun ConnectionCard(viewModel: AppViewModel) {
         hasScooterSample = state != null,
         lastPollAtMillis = lastPollAt,
         nowMillis = nowMillis,
+        presentedTransport = connectionSync.presentedTransport,
     )
+    // Throttled diagnostics: keyed on the *presented* label/tone only, so
+    // this fires once per genuine presentation change (plus once on first
+    // composition), never per poll/tick/batch. Future log exports can
+    // prove the pill stopped blinking by counting these lines.
+    LaunchedEffect(presentation.label, presentation.tone) {
+        AppLog.i(
+            TAG_TELEMETRY_UI,
+            "connection presentation label=${presentation.label} tone=${presentation.tone}",
+        )
+    }
     val color = when (presentation.tone) {
         TelemetryConnectionTone.SUCCESS -> Color(0xFF1B8A5A)
         TelemetryConnectionTone.WARNING -> Color(0xFFB26A00)
         TelemetryConnectionTone.INFO -> MaterialTheme.colorScheme.tertiary
         TelemetryConnectionTone.ERROR -> MaterialTheme.colorScheme.error
     }
+    // The LAN host wins while a LAN session is active; otherwise name the
+    // last *authenticated* sync transport, never the endpoint currently
+    // being attempted (which cycles local -> relay under pre-auth failure).
     val endpointText = when {
         viewModel.activeHost.isNotBlank() ->
             "${viewModel.activeHost}:${viewModel.activePort}"
-        syncStatus.transportLabel != null -> syncStatus.transportLabel!!
+        connectionSync.presentedTransportLabel != null ->
+            connectionSync.presentedTransportLabel!!
         else -> ""
     }
     Card(Modifier.fillMaxWidth()) {
@@ -166,9 +216,12 @@ private fun ConnectionCard(viewModel: AppViewModel) {
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Fixed minimum height + weighted, ellipsised endpoint text:
+            // the pill keeps its size/position and the endpoint can never
+            // push it around or reflow the row when its text changes.
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusPill(presentation.label, color)
@@ -177,6 +230,10 @@ private fun ConnectionCard(viewModel: AppViewModel) {
                         endpointText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End,
                     )
                 }
             }
@@ -191,17 +248,28 @@ private fun ConnectionCard(viewModel: AppViewModel) {
                     },
                 )
             }
+            // Always both texts, single-line, tabular digits: the "Updated"
+            // time (and frames/s) change on every poll, and neither may
+            // change this row's height or move anything else on screen.
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     "Updated ${viewModel.lastPollAt?.let(::formatTime) ?: "–"}",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall
+                        .copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
                 )
-                state?.framesPerSecond?.let {
-                    Text("$it frames/s", style = MaterialTheme.typography.bodySmall)
-                }
+                Text(
+                    state?.framesPerSecond?.let { "$it frames/s" } ?: "–",
+                    style = MaterialTheme.typography.bodySmall
+                        .copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    textAlign = TextAlign.End,
+                )
             }
             // The raw LAN error is shown only for the genuine error tone;
             // while away, transient unreachability is explained by the
@@ -298,7 +366,8 @@ private fun LocationCard(state: ScooterState) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                SignalList(locationItems(state))
+                val rows = remember(state) { locationItems(state) }
+                SignalList(rows)
                 Button(
                     onClick = { openInMaps() },
                     modifier = Modifier.fillMaxWidth(),
@@ -310,32 +379,6 @@ private fun LocationCard(state: ScooterState) {
     }
 }
 
-private fun locationItems(state: ScooterState): List<Pair<String, String>> = buildList {
-    state.latitude?.let { add("Latitude" to ScooterLocationUri.formatCoordinate(it)) }
-    state.longitude?.let { add("Longitude" to ScooterLocationUri.formatCoordinate(it)) }
-    add(
-        "Accuracy" to (state.locationAccuracyM
-            ?.let { "%.1f m".format(Locale.US, it) }
-            ?: "–"),
-    )
-    add(
-        "Altitude" to (state.locationAltitudeM
-            ?.let { "%.1f m".format(Locale.US, it) }
-            ?: "–"),
-    )
-    add("Provider" to (state.locationProvider ?: "–"))
-    add(
-        "Fix age" to (state.locationFixAgeS
-            ?.let { "%.1f s".format(Locale.US, it) }
-            ?: "–"),
-    )
-    state.locationSpeedKmh?.let {
-        add("Speed" to "%.1f km/h".format(Locale.US, it))
-    }
-    state.locationBearingDeg?.let {
-        add("Bearing" to "%.0f°".format(Locale.US, it))
-    }
-}
 
 @Composable
 private fun OverviewCard(state: ScooterState) {
@@ -406,87 +449,4 @@ private fun MetricTile(
     }
 }
 
-private fun MutableList<Pair<String, String>>.metric(
-    label: String,
-    value: Double?,
-    suffix: String = "",
-    decimals: Int = 1,
-) {
-    if (value != null) add(label to "%.${decimals}f%s".format(value, suffix))
-}
-
-private fun MutableList<Pair<String, String>>.flag(
-    label: String,
-    value: Boolean?,
-    trueText: String = "Yes",
-    falseText: String = "No",
-) {
-    if (value != null) add(label to if (value) trueText else falseText)
-}
-
-private fun batteryItems(state: ScooterState): List<Pair<String, String>> =
-    buildList {
-        metric("State of charge", state.batteryPercent, " %", 1)
-        state.batteryPercentSource?.let { add("SoC source" to it) }
-        // The BMS does not implement SOH on every model; say so instead of
-        // showing a sentinel (or hiding the row and letting it appear to flap).
-        val health = state.batteryHealthPercent
-            ?.let { "%.1f %%".format(it) }
-            ?: "Not reported"
-        add("Battery health" to health)
-        metric("Pack voltage", state.packVoltage, " V", 1)
-        metric("Battery current", state.batteryCurrent, " A", 2)
-        metric("Motor current", state.motorCurrent, " A", 2)
-        metric("Cell voltage min", state.cellVoltageMinV, " V", 3)
-        metric("Cell voltage max", state.cellVoltageMaxV, " V", 3)
-        metric("Cell delta", state.cellVoltageDeltaMv, " mV", 0)
-        metric("Range eco", state.rangeEcoKm, " km", 1)
-        metric("Range sport", state.rangeSportKm, " km", 1)
-    }
-
-private fun chargingItems(state: ScooterState): List<Pair<String, String>> =
-    buildList {
-        flag("Charging", state.charging)
-        flag("Charger plugged in", state.chargerPluggedIn)
-        metric("Charging power", state.chargingPowerW, " W", 0)
-        metric("Charging current", state.chargingCurrentA, " A", 2)
-        metric("Charging voltage", state.chargingVoltageV, " V", 1)
-        metric("Charging rate", state.chargingRatePercent, " %", 0)
-        metric("Time to 80% (slow)", state.chargeTimeTo80SlowMin, " min", 0)
-        metric("Time to full (slow)", state.chargeTimeToFullSlowMin, " min", 0)
-    }
-
-private fun temperatureItems(state: ScooterState): List<Pair<String, String>> =
-    buildList {
-        metric("Motor", state.motorTemperatureC, " °C", 1)
-        metric("Controller", state.controllerTemperatureC, " °C", 1)
-        metric("Pack", state.packTemperatureC, " °C", 1)
-        metric("Pack min", state.packTemperatureMinC, " °C", 1)
-        metric("Pack max", state.packTemperatureMaxC, " °C", 1)
-        metric("PDU", state.pduTemperatureC, " °C", 1)
-        metric("Balancing", state.balancingTemperatureC, " °C", 1)
-    }
-
-private fun vehicleItems(state: ScooterState): List<Pair<String, String>> =
-    buildList {
-        flag("Locked", state.locked)
-        flag("Side stand", state.sideStandUp, trueText = "Up", falseText = "Down")
-        flag("Front brake", state.frontBrakePressed, trueText = "Pressed", falseText = "Released")
-        flag("Rear brake", state.rearBrakePressed, trueText = "Pressed", falseText = "Released")
-        state.vehicleState?.let { add("Vehicle state" to it) }
-        add("Faults" to if (state.faults.isEmpty()) "None" else state.faults.joinToString(", "))
-    }
-
-private fun linkItems(state: ScooterState): List<Pair<String, String>> =
-    buildList {
-        state.host?.let { add("Reported host" to it) }
-        state.framesPerSecond?.let { add("Frames/s" to it.toString()) }
-        state.canPacketsTotal?.let { add("CAN packets" to it.toString()) }
-        state.decodedFramesTotal?.let { add("Decoded frames" to it.toString()) }
-        state.lastRawFrameId?.let { add("Last frame id" to it) }
-        state.lastVehicleFrameAt?.let { add("Last vehicle frame" to it) }
-        state.appVersion?.let { version ->
-            add("Service version" to (state.buildNumber?.let { "$version ($it)" } ?: version))
-        }
-        state.updatedAt?.let { add("Scooter updated at" to it) }
-    }
+private const val TAG_TELEMETRY_UI = "TelemetryUi"

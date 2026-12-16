@@ -60,17 +60,165 @@ fun syncBanner(status: SyncStatus, nowMillis: Long): String? {
  */
 const val LIVE_TELEMETRY_MAX_AGE_MS: Long = 10_000L
 
-/** True only for a present sample whose poll landed within [LIVE_TELEMETRY_MAX_AGE_MS]. */
+/**
+ * Presentation grace window for the streaming label, measured from the
+ * last *successful* poll ([RideSessionState.lastPollAt] only moves on
+ * success). A single timed-out poll takes up to ~5s to fail plus the ~2s
+ * poll interval, and field logs show such timeouts landing between
+ * successes; instantly dropping "Connected · streaming" on the first
+ * failure (the old `lastPollFailed` short-circuit) made the pill and the
+ * endpoint text blink on every such beat. With a 20s grace the label
+ * survives isolated failures and repeated failures transition exactly
+ * once, when the last success ages past this window — at which point the
+ * freshness tick (see [staleTransitionDelayMillis]) fires a single time.
+ */
+const val LIVE_TELEMETRY_GRACE_MS: Long = 20_000L
+
+/**
+ * True only for a present sample whose last successful poll landed within
+ * the grace window ([LIVE_TELEMETRY_GRACE_MS]).
+ *
+ * [lastPollFailed] is deliberately *not* an instant disqualifier any more:
+ * it describes only the most recent beat, and within the grace window one
+ * failed beat must not flip the presented state (see
+ * [LIVE_TELEMETRY_GRACE_MS]). The parameter is retained so callers/tests
+ * keep passing the controller's flag explicitly; age bounds staleness.
+ */
 fun hasFreshLiveSample(
     hasScooterSample: Boolean,
     lastPollAtMillis: Long?,
     nowMillis: Long,
     lastPollFailed: Boolean,
 ): Boolean {
-    if (!hasScooterSample || lastPollFailed) return false
+    if (!hasScooterSample) return false
     val polledAt = lastPollAtMillis ?: return false
-    return nowMillis - polledAt in 0..LIVE_TELEMETRY_MAX_AGE_MS
+    return nowMillis - polledAt in 0..LIVE_TELEMETRY_GRACE_MS
 }
+
+/**
+ * Milliseconds to wait from [nowMillis] until the sample polled at
+ * [lastPollAtMillis] stops being fresh under [hasFreshLiveSample], or null
+ * when no transition is pending (no poll yet, or already stale). The UI
+ * sleeps for this long in a single `delay` instead of ticking every
+ * second: the +1 ensures the wake lands strictly past the inclusive
+ * freshness boundary. Pure so the scheduling is unit-testable.
+ */
+fun staleTransitionDelayMillis(
+    lastPollAtMillis: Long?,
+    nowMillis: Long,
+    graceMs: Long = LIVE_TELEMETRY_GRACE_MS,
+): Long? {
+    val polledAt = lastPollAtMillis ?: return null
+    val remaining = polledAt + graceMs - nowMillis
+    return if (remaining < 0L) null else remaining + 1L
+}
+
+/**
+ * The sync transport the home card is allowed to *name*: the endpoint of
+ * the last session that actually authenticated. Attempt endpoints are
+ * never presented directly — while the reconnect loop cycles
+ * local-scooter pre-auth timeout (5s) -> relay unavailable -> local …,
+ * the attempt transport flips every cycle, which is exactly the label
+ * flicker seen in the field.
+ */
+data class PresentedTransport(
+    val kind: SyncTransportKind,
+    val host: String?,
+    val port: Int?,
+) {
+    /** Same rendering as `SyncStatus.transportLabel` for an authenticated endpoint. */
+    val label: String
+        get() {
+            val validHost = host?.takeIf { it.isNotBlank() }
+            return when {
+                validHost != null && port != null -> "${kind.label} · $validHost:$port"
+                validHost != null -> "${kind.label} · $validHost"
+                else -> kind.label
+            }
+        }
+}
+
+/** The status's own transport as a [PresentedTransport], or null when it names none. */
+fun SyncStatus.toPresentedTransport(): PresentedTransport? {
+    val kind = transportKind ?: return null
+    return PresentedTransport(kind, endpointHost, endpointPort)
+}
+
+/**
+ * Stateful selector for the transport named on the home card.
+ *
+ * Rules: while a session is authenticated (`connected`) the presented
+ * transport follows the status (that endpoint just proved itself); while
+ * disconnected/reconnecting the last authenticated transport is kept,
+ * however many pre-auth attempts cycle in between; when sync is not
+ * running at all the presented transport clears. A phone that has never
+ * authenticated in this process presents no transport (generic
+ * "Reconnecting…" wording) until its first session authenticates.
+ */
+class PresentedTransportTracker {
+    private var presented: PresentedTransport? = null
+
+    @Synchronized
+    fun update(status: SyncStatus): PresentedTransport? {
+        if (status.connected) {
+            status.toPresentedTransport()?.let { presented = it }
+        } else if (!status.running) {
+            presented = null
+        }
+        return presented
+    }
+
+    @Synchronized
+    fun current(): PresentedTransport? = presented
+
+    @Synchronized
+    fun reset() {
+        presented = null
+    }
+}
+
+/**
+ * The slice of [SyncStatus] the home connection card actually presents:
+ * running/connected/phase/last-error plus the *authenticated* transport.
+ * The high-frequency counters (batches, records, acks, sequences, retry
+ * deadlines) are deliberately excluded so a ViewModel flow of these
+ * inputs, distinct-until-changed, does not recompose the card on every
+ * sync batch. [toSyncStatus] rebuilds a counter-free status for the
+ * (pure) [telemetryConnectionPresentation] function.
+ */
+data class ConnectionSyncInputs(
+    val running: Boolean = false,
+    val connected: Boolean = false,
+    val phase: SyncPhase = SyncPhase.DISABLED,
+    val lastError: String? = null,
+    val presentedTransport: PresentedTransport? = null,
+) {
+    /** Label of the last authenticated transport, or null when none may be named. */
+    val presentedTransportLabel: String? get() = presentedTransport?.label
+
+    /** Counter-free status carrying the presented (authenticated) transport. */
+    fun toSyncStatus(): SyncStatus = SyncStatus(
+        running = running,
+        connected = connected,
+        phase = phase,
+        lastError = lastError,
+        transportKind = presentedTransport?.kind,
+        endpointHost = presentedTransport?.host,
+        endpointPort = presentedTransport?.port,
+    )
+}
+
+/** Presentation inputs for [status] given its authenticated [presentedTransport]. */
+fun connectionSyncInputs(
+    status: SyncStatus,
+    presentedTransport: PresentedTransport?,
+): ConnectionSyncInputs = ConnectionSyncInputs(
+    running = status.running,
+    connected = status.connected,
+    phase = status.phase,
+    lastError = status.lastError,
+    presentedTransport = presentedTransport,
+)
 
 /** Tone of the telemetry connection pill, mapped to theme colours by the card. */
 enum class TelemetryConnectionTone { SUCCESS, WARNING, INFO, ERROR }
@@ -98,6 +246,15 @@ data class TelemetryConnectionPresentation(
  * state with a last-known-values explanation, never a terminal-looking
  * error; the technical LAN error stays for the genuine at-home poll-failure
  * case ([TelemetryConnectionTone.ERROR]).
+ *
+ * Damping (anti-flicker): [presentedTransport] is the last *authenticated*
+ * sync transport (see [PresentedTransportTracker]); the reconnecting
+ * branches below are worded from it — or generically when nothing has
+ * authenticated yet — never from the endpoint currently being attempted,
+ * so a local-pre-auth-timeout -> relay-unavailable -> local cycle cannot
+ * alternate the label. Callers that pass none fall back to the status's
+ * transport only while it is connected (authenticated), preserving the
+ * historic behaviour for stateless callers/tests.
  */
 fun telemetryConnectionPresentation(
     isLanConnected: Boolean,
@@ -109,6 +266,7 @@ fun telemetryConnectionPresentation(
     hasScooterSample: Boolean = false,
     lastPollAtMillis: Long? = null,
     nowMillis: Long = 0L,
+    presentedTransport: PresentedTransport? = null,
 ): TelemetryConnectionPresentation {
     val freshLiveSample = hasFreshLiveSample(
         hasScooterSample = hasScooterSample,
@@ -121,6 +279,9 @@ fun telemetryConnectionPresentation(
         syncStatus.connected && syncStatus.transportKind == SyncTransportKind.RELAY
     val localSyncing =
         syncStatus.connected && syncStatus.transportKind == SyncTransportKind.LOCAL_SCOOTER
+    // Kind the reconnecting wording may rely on: the authenticated one.
+    val presentedKind = presentedTransport?.kind
+        ?: if (syncStatus.connected) syncStatus.transportKind else null
 
     return when {
         lanLive && telemetryStatus == "active" ->
@@ -151,8 +312,9 @@ fun telemetryConnectionPresentation(
 
         localSyncing ->
             // Local *sync* is authenticated but no live LAN poll has landed
-            // (or the last one is stale/failed): say exactly that, instead
-            // of claiming streaming over a "Waiting for scooter data…" body.
+            // (or the last successful one is beyond the grace window): say
+            // exactly that, instead of claiming streaming over a
+            // "Waiting for scooter data…" body.
             TelemetryConnectionPresentation(
                 "Local sync connected · waiting for live data",
                 detail = "Local sync is connected, but live telemetry has not " +
@@ -185,29 +347,32 @@ fun telemetryConnectionPresentation(
         hasConfiguredSession && syncStatus.running &&
             (syncStatus.phase == SyncPhase.CONNECTING ||
                 syncStatus.phase == SyncPhase.AUTHENTICATING) ->
-            if (syncStatus.transportKind == SyncTransportKind.LOCAL_SCOOTER) {
+            // Generic on purpose: the attempt endpoint cycles local -> relay
+            // -> local while pre-auth fails, and naming it here alternated
+            // the pill every cycle. The last authenticated transport (if
+            // any) is named separately, and only changes after a new
+            // endpoint authenticates (PresentedTransportTracker).
+            TelemetryConnectionPresentation(
+                "Reconnecting…",
+                detail = "Reconnecting sync; showing last known values.",
+                tone = TelemetryConnectionTone.INFO,
+            )
+
+        hasConfiguredSession && syncStatus.running ->
+            if (presentedKind == SyncTransportKind.LOCAL_SCOOTER) {
                 TelemetryConnectionPresentation(
-                    "Connecting…",
-                    detail = "Away from scooter; trying the scooter network first, " +
-                        "then the relay. Showing last known values.",
+                    "Reconnecting…",
+                    detail = "Reconnecting sync; showing last known values.",
                     tone = TelemetryConnectionTone.INFO,
                 )
             } else {
                 TelemetryConnectionPresentation(
-                    "Away · connecting via relay…",
-                    detail = "Away from scooter; connecting via relay. " +
+                    "Away · relay reconnecting",
+                    detail = "Away from scooter; reconnecting. " +
                         "Showing last known values.",
                     tone = TelemetryConnectionTone.INFO,
                 )
             }
-
-        hasConfiguredSession && syncStatus.running ->
-            TelemetryConnectionPresentation(
-                "Away · relay reconnecting",
-                detail = "Away from scooter; reconnecting via relay. " +
-                    "Showing last known values.",
-                tone = TelemetryConnectionTone.INFO,
-            )
 
         hasConfiguredSession ->
             TelemetryConnectionPresentation(

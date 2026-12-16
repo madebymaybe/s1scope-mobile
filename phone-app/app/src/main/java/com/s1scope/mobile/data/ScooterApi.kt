@@ -52,6 +52,16 @@ object PairingResponse {
 class ScooterApi(
     private val connectTimeoutMs: Int = 4_000,
     private val readTimeoutMs: Int = 5_000,
+    /**
+     * Battery-health hysteresis for this client. The process-wide poll
+     * owner and the ViewModel share one instance (see
+     * `RideSessionController.batteryHealthResolver`) so a last-valid health
+     * reading held against sentinel flicker survives across poll iterations
+     * and connect probes. Callers that construct a bare `ScooterApi()` get a
+     * fresh resolver, which behaves exactly like the stateless resolution
+     * until it has seen a valid reading.
+     */
+    private val batteryHealthResolver: BatteryHealthResolver = BatteryHealthResolver(),
 ) {
 
     fun health(host: String, port: Int): ApiResult<Health> =
@@ -87,15 +97,28 @@ class ScooterApi(
                 if (http.status in 200..299) {
                     try {
                         val parsed = StateParser.parseDetailed(http.body)
-                        val state = parsed.state
-                        val health = parsed.batteryHealth
+                        // Presentation hysteresis: a flickering sentinel (0)
+                        // must not flip the shown health between polls, while
+                        // the raw values below are still logged every poll.
+                        val health = batteryHealthResolver.apply(parsed.batteryHealth)
+                        val state = parsed.state.copy(batteryHealthPercent = health.percent)
                         // Raw health values (numbers, no secrets) so a flapping
-                        // BMS can be diagnosed from an exported log.
+                        // BMS can be diagnosed from an exported log. When a
+                        // value is held, both the direct (this poll) and the
+                        // presented (held) outcomes are logged so an export
+                        // proves the flicker was suppressed, not absent.
                         if (health.rawValues.isNotEmpty()) {
                             AppLog.d(
                                 TAG,
-                                "battery health raw=${health.rawValues} " +
-                                    "-> ${health.percent ?: "not reported"} (${health.reason})",
+                                if (health.held) {
+                                    "battery health raw=${health.rawValues} " +
+                                        "-> held ${health.percent} " +
+                                        "(direct=${health.directPercent ?: "not reported"}, " +
+                                        "${health.reason})"
+                                } else {
+                                    "battery health raw=${health.rawValues} " +
+                                        "-> ${health.percent ?: "not reported"} (${health.reason})"
+                                },
                             )
                         }
                         AppLog.d(

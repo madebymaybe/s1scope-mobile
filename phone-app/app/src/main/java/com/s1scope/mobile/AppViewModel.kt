@@ -43,15 +43,20 @@ import com.s1scope.mobile.data.sync.SyncedRideSegmenter
 import com.s1scope.mobile.data.sync.SyncedSummary
 import com.s1scope.mobile.log.AppLog
 import com.s1scope.mobile.log.LogMasking
+import com.s1scope.mobile.ui.ConnectionSyncInputs
+import com.s1scope.mobile.ui.PresentedTransportTracker
+import com.s1scope.mobile.ui.connectionSyncInputs
 import com.s1scope.mobile.service.RideSessionController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -65,8 +70,11 @@ import kotlinx.coroutines.withContext
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsStore = SettingsStore(application)
-    private val api = ScooterApi()
     private val controller = RideSessionController.get(application)
+    // Shares the controller's battery-health hysteresis state, so the
+    // connect-probe state and the poll-loop state present health as one
+    // continuous (non-flapping) series.
+    private val api = ScooterApi(batteryHealthResolver = controller.batteryHealthResolver)
     private val rides = controller.repository
 
     // LAN discovery of the scooter's `_ola-telemetry._tcp` advert. Declared
@@ -129,6 +137,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .map { Unit },
     )
     val syncStatus: StateFlow<SyncStatus> get() = relayClient.status
+
+    /**
+     * Home connection-card inputs: the presented slice of [syncStatus]
+     * (running/connected/phase/last-error + last *authenticated*
+     * transport), distinct-until-changed. The full [syncStatus] changes on
+     * every batch counter, retry deadline and attempt-endpoint update;
+     * feeding that straight into the home card recomposed it several
+     * times a second and let the attempt transport alternate the endpoint
+     * label. This flow emits only when something the card presents
+     * actually changes, and its transport only switches after a new
+     * endpoint authenticates (see `PresentedTransportTracker`).
+     */
+    private val presentedTransportTracker = PresentedTransportTracker()
+    val connectionSyncStatus: StateFlow<ConnectionSyncInputs> =
+        relayClient.status
+            .map { status ->
+                connectionSyncInputs(status, presentedTransportTracker.update(status))
+            }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.Eagerly, ConnectionSyncInputs())
 
     // Connection form.
     var hostInput by mutableStateOf("")

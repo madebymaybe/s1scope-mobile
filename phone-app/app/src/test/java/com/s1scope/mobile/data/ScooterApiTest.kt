@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 import org.junit.After
@@ -104,6 +105,30 @@ class ScooterApiTest {
         val sent = lastPairBody.get()
         assertNotNull(sent)
         assertEquals("123456", JSONObject(sent!!).getString("code"))
+    }
+
+    @Test
+    fun `battery health sentinel flicker is held across polls at the api layer`() {
+        // The filed pattern: 100 -> 0 -> (sustained 0 past the hold window).
+        val now = AtomicLong(0L)
+        val flickerApi = ScooterApi(
+            connectTimeoutMs = 2_000,
+            readTimeoutMs = 2_000,
+            batteryHealthResolver = BatteryHealthResolver(clock = { now.get() }),
+        )
+
+        stateBody = """{"connected":true,"battery_health_percent":100}"""
+        var result = flickerApi.state("127.0.0.1", port, "key")
+        assertEquals(100.0, (result as ApiResult.Success).value.batteryHealthPercent!!, 0.0)
+
+        now.addAndGet(2_000L)
+        stateBody = """{"connected":true,"battery_health_percent":0}"""
+        result = flickerApi.state("127.0.0.1", port, "key")
+        assertEquals(100.0, (result as ApiResult.Success).value.batteryHealthPercent!!, 0.0)
+
+        now.addAndGet(BatteryHealthResolver.DEFAULT_HOLD_DURATION_MS)
+        result = flickerApi.state("127.0.0.1", port, "key")
+        org.junit.Assert.assertNull((result as ApiResult.Success).value.batteryHealthPercent)
     }
 
     @Test

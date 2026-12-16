@@ -3,6 +3,7 @@ package com.s1scope.mobile.service
 import android.content.Context
 import com.s1scope.mobile.AppVisibility
 import com.s1scope.mobile.data.ApiResult
+import com.s1scope.mobile.data.BatteryHealthResolver
 import com.s1scope.mobile.data.OpenRide
 import com.s1scope.mobile.data.RideDatabase
 import com.s1scope.mobile.data.RideInput
@@ -84,7 +85,19 @@ class RideSessionController private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val settings = SettingsStore(appContext)
-    private val api = ScooterApi()
+
+    /**
+     * Shared battery-health hysteresis, owned here because this controller
+     * is the process-wide poll owner: the instance is handed to both this
+     * controller's [ScooterApi] (the poll loop) and the ViewModel's
+     * connect-probe API, so a held last-valid health reading (see
+     * [com.s1scope.mobile.data.BatteryHealthResolver]) is one continuous
+     * presentation across polls instead of resetting per client. Reset on
+     * disconnect / session-endpoint change so one scooter's held health
+     * can never bleed into another session.
+     */
+    internal val batteryHealthResolver = BatteryHealthResolver()
+    private val api = ScooterApi(batteryHealthResolver = batteryHealthResolver)
 
     /** One SQLite helper for the whole process (rides and relay ledger). */
     val database: RideDatabase = RideDatabase(appContext)
@@ -148,11 +161,18 @@ class RideSessionController private constructor(context: Context) {
         initialState: ScooterState? = null,
     ) {
         if (host.isBlank() || port <= 0) return
-        synchronized(connectionLock) {
+        val endpointChanged = synchronized(connectionLock) {
+            val changed = this.host.isNotBlank() &&
+                (this.host != host || this.port != port)
             this.host = host
             this.port = port
             this.apiKey = apiKey
+            changed
         }
+        // A held battery-health value belongs to the previous scooter
+        // session; never carry it across an endpoint change. (Same-host
+        // resumes/reconnects keep the hold: it is the same BMS flapping.)
+        if (endpointChanged) batteryHealthResolver.reset()
         settings.setRecordingEnabled(true)
         recoveryWatchdog?.cancel()
         recoveryWatchdog = null
@@ -318,6 +338,7 @@ class RideSessionController private constructor(context: Context) {
     fun disconnect() {
         pollJob?.cancel()
         pollJob = null
+        batteryHealthResolver.reset()
         recoveryWatchdog?.cancel()
         recoveryWatchdog = null
         val end = synchronized(sessionLock) { session.onStop(clock(), "disconnected") }
