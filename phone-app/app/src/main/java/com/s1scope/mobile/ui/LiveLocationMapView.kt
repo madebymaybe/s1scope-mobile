@@ -2,6 +2,9 @@ package com.s1scope.mobile.ui
 
 import android.content.Context
 import android.graphics.Color
+import android.view.MotionEvent
+import android.widget.FrameLayout
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -20,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -51,6 +56,16 @@ import org.osmdroid.views.overlay.Polygon
  * MapView; leaving the composition (item disposed by the LazyColumn,
  * navigating away) pauses and detaches it exactly once via the holder
  * guard, whether that arrives through `onRelease` or the dispose effect.
+ *
+ * Touch: the MapView sits inside [TwoFingerMapContainer], which gates
+ * every event through [TwoFingerMapGestureGate] (pure decisions in
+ * `LiveLocationMapTouchGate.kt`). One finger never reaches the
+ * MapView — the telemetry page scrolls instead — while two fingers
+ * pan/pinch; lifting back to one finger ends the map gesture with a
+ * synthesised `ACTION_CANCEL` and swallows the rest of that finger's
+ * travel, so the next page scroll cannot jump the camera. The
+ * Recenter button is a Compose sibling *outside* the container, so it
+ * stays a normal one-tap control, as does Open-in-maps in the card.
  *
  * Attribution: osmdroid 6.1.20 does not add its [CopyrightOverlay] by
  * default (verified against the AAR: MapView/DefaultOverlayManager never
@@ -157,15 +172,37 @@ fun LiveLocationMap(fix: LiveLocationFix, modifier: Modifier = Modifier) {
             .clip(RoundedCornerShape(12.dp)),
     ) {
         AndroidView(
-            factory = { context -> createLiveLocationMapView(context, holder) },
-            update = { mapView ->
+            factory = { context ->
+                TwoFingerMapContainer(context, createLiveLocationMapView(context, holder))
+            },
+            update = {
                 val forceRecenter =
                     recenterRequest != holder.lastHandledRecenterRequest
                 if (forceRecenter) holder.lastHandledRecenterRequest = recenterRequest
-                applyLiveLocationFix(mapView, holder, fix, forceRecenter)
+                // The container is the AndroidView; marker/camera work
+                // still targets the MapView inside it.
+                holder.mapView?.let { applyLiveLocationFix(it, holder, fix, forceRecenter) }
             },
             onRelease = { holder.detachMapView() },
             modifier = Modifier.fillMaxSize(),
+        )
+        // Pointer-transparent (no pointer input of its own, so touches
+        // fall through to the map/page handling below it): it only
+        // explains the two-finger rule. Top-start keeps it clear of
+        // Recenter (top-end) and of osmdroid's in-map copyright (drawn
+        // bottom-start); the card caption under the map keeps the
+        // attribution visible regardless.
+        Text(
+            LIVE_MAP_TWO_FINGER_HINT,
+            style = MaterialTheme.typography.labelSmall,
+            color = ComposeColor.White,
+            maxLines = 1,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(50))
+                .background(ComposeColor.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
         )
         Button(
             onClick = { recenterRequest++ },
@@ -185,7 +222,8 @@ private fun createLiveLocationMapView(context: Context, holder: LiveLocationMapH
     return MapView(context).apply {
         holder.mapView = this
         holder.detached = false
-        // Pinch/pan only; the built-in +/- controls would crowd a card map.
+        // Two-finger pinch/pan only (the container withholds one-finger
+        // events); the built-in +/- controls would crowd a card map.
         zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
         setMultiTouchControls(true)
         minZoomLevel = 3.0
@@ -200,6 +238,174 @@ private fun createLiveLocationMapView(context: Context, holder: LiveLocationMapH
         holder.marker = marker
         overlays.add(marker)
     }
+}
+
+/**
+ * Touch gate around the [MapView]: the only child, filling the
+ * container at (0, 0), so event coordinates need no translation when
+ * forwarded by hand. `dispatchTouchEvent` is overridden outright (the
+ * `ViewGroup` defaults — child targeting / `onInterceptTouchEvent` —
+ * are bypassed) because the stream must be split three ways: withheld
+ * from the map for the page scroller (one finger), forwarded with a
+ * synthesised `ACTION_DOWN` (second finger), and cancelled +
+ * swallowed (back to one finger). The decisions themselves are pure
+ * ([TwoFingerMapGestureGate]); this class only translates `MotionEvent`
+ * <-> gate and performs the synthesised dispatches.
+ *
+ * Why not just toggle the MapView's enabled/multi-touch flags?
+ * osmdroid 6.1.20 does all touch work inside its own
+ * `dispatchTouchEvent` (verified against the AAR): one-finger pan is
+ * its internal `GestureDetector`, pinch is its `MultiTouchController`,
+ * and neither consults `View.isEnabled`, so gating has to happen
+ * *before* events reach the MapView. Forwarded events are dispatched
+ * synchronously into those detectors, which copy what they need
+ * (positions, velocity samples), so the real event may be recycled by
+ * its owner right afterwards; synthesised events are recycled here in
+ * a `finally` immediately after dispatch.
+ *
+ * The first `ACTION_DOWN` is claimed (reported handled) without being
+ * forwarded and without disallowing parent interception: Compose's
+ * interop layer keeps routing the stream to this container while
+ * leaving the change unconsumed for the `LazyColumn` scroller, which
+ * owns one-finger drags. When the second finger lands,
+ * `requestDisallowInterceptTouchEvent(true)` (forwarded by the
+ * `AndroidViewHolder` parent to Compose's interop filter) makes this
+ * container consume subsequent changes before they reach the
+ * scroller, which cancels its drag. It is released again when the
+ * gesture ends (last finger up / cancel), tracked by
+ * [parentInterceptDisallowed] so the request fires only on changes.
+ */
+private class TwoFingerMapContainer(
+    context: Context,
+    private val mapView: MapView,
+) : FrameLayout(context) {
+
+    private val gate = TwoFingerMapGestureGate()
+    private var parentInterceptDisallowed: Boolean = false
+
+    init {
+        addView(
+            mapView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        )
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val decision = gate.onEvent(
+            action = event.actionMasked.toLiveMapPointerAction(),
+            pointerCount = event.pointerCount,
+        )
+        syncParentInterceptDisallowance()
+        return when (decision) {
+            LiveMapTouchDecision.CLAIM_WITHOUT_FORWARDING -> true
+            LiveMapTouchDecision.PASS_TO_PARENT -> false
+            LiveMapTouchDecision.SWALLOW -> true
+            LiveMapTouchDecision.FORWARD_TO_MAP -> {
+                mapView.dispatchTouchEvent(event)
+                true
+            }
+            LiveMapTouchDecision.SYNTHESIZE_DOWN_AND_FORWARD -> {
+                // The map missed the first finger's DOWN (withheld for
+                // page scrolling); give it one now, at that finger's
+                // current position, before the real POINTER_DOWN.
+                dispatchSynthesized(event, MotionEvent.ACTION_DOWN, pointerIndex = 0)
+                mapView.dispatchTouchEvent(event)
+                true
+            }
+            LiveMapTouchDecision.FORWARD_THEN_CANCEL_MAP_GESTURE -> {
+                mapView.dispatchTouchEvent(event)
+                dispatchSynthesized(
+                    event,
+                    MotionEvent.ACTION_CANCEL,
+                    pointerIndex = remainingPointerIndex(event),
+                )
+                true
+            }
+            LiveMapTouchDecision.CANCEL_MAP_GESTURE -> {
+                dispatchSynthesized(
+                    event,
+                    MotionEvent.ACTION_CANCEL,
+                    pointerIndex = remainingPointerIndex(event),
+                )
+                true
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        // A gesture cannot outlive the view (the holder pauses/detaches
+        // the MapView separately); drop the gate so a reused container
+        // starts from a clean idle state.
+        gate.reset()
+        parentInterceptDisallowed = false
+        super.onDetachedFromWindow()
+    }
+
+    private fun syncParentInterceptDisallowance() {
+        val desired = gate.shouldDisallowParentIntercept
+        if (desired == parentInterceptDisallowed) return
+        parentInterceptDisallowed = desired
+        requestDisallowInterceptTouchEvent(desired)
+    }
+
+    /**
+     * The pointer that is still down after a `POINTER_UP`: the first
+     * index other than the lifting pointer's action index (plain index
+     * 0 for every other action).
+     */
+    private fun remainingPointerIndex(event: MotionEvent): Int {
+        if (event.actionMasked != MotionEvent.ACTION_POINTER_UP) return 0
+        val liftingIndex = event.actionIndex
+        for (index in 0 until event.pointerCount) {
+            if (index != liftingIndex) return index
+        }
+        return 0
+    }
+
+    /**
+     * Dispatch a one-pointer copy of [source]'s pointer at
+     * [pointerIndex] with a different [action] (the synthesised
+     * `ACTION_DOWN`/`ACTION_CANCEL`), then recycle it. Coordinates are
+     * already in container/MapView space (child fills the container).
+     */
+    private fun dispatchSynthesized(source: MotionEvent, action: Int, pointerIndex: Int) {
+        if (pointerIndex !in 0 until source.pointerCount) return
+        val properties = MotionEvent.PointerProperties()
+        source.getPointerProperties(pointerIndex, properties)
+        val coordinates = MotionEvent.PointerCoords()
+        source.getPointerCoords(pointerIndex, coordinates)
+        val synthesized = MotionEvent.obtain(
+            source.downTime,
+            source.eventTime,
+            action,
+            1,
+            arrayOf(properties),
+            arrayOf(coordinates),
+            source.metaState,
+            source.buttonState,
+            source.xPrecision,
+            source.yPrecision,
+            source.deviceId,
+            source.edgeFlags,
+            source.source,
+            0,
+        )
+        try {
+            mapView.dispatchTouchEvent(synthesized)
+        } finally {
+            synthesized.recycle()
+        }
+    }
+}
+
+private fun Int.toLiveMapPointerAction(): LiveMapPointerAction = when (this) {
+    MotionEvent.ACTION_DOWN -> LiveMapPointerAction.DOWN
+    MotionEvent.ACTION_POINTER_DOWN -> LiveMapPointerAction.POINTER_DOWN
+    MotionEvent.ACTION_MOVE -> LiveMapPointerAction.MOVE
+    MotionEvent.ACTION_POINTER_UP -> LiveMapPointerAction.POINTER_UP
+    MotionEvent.ACTION_UP -> LiveMapPointerAction.UP
+    MotionEvent.ACTION_CANCEL -> LiveMapPointerAction.CANCEL
+    else -> LiveMapPointerAction.OTHER
 }
 
 private fun applyLiveLocationFix(

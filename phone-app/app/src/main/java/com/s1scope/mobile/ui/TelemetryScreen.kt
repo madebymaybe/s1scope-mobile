@@ -410,8 +410,12 @@ private fun RideCard(presentation: RideStatusPresentation, onStopRide: () -> Uni
  * (osmdroid) map shows the live marker and accuracy circle above the
  * numeric rows; the button below it still opens an external maps app via
  * a `geo:` intent, falling back to OpenStreetMap in the browser when no
- * app handles `geo:`. The card itself is no longer tap-to-open: the map
- * needs those touches for pan/zoom.
+ * app handles `geo:`. The card itself is no longer tap-to-open: a
+ * one-finger drag starting on the map scrolls this page (the map is
+ * inert to one finger), and only a two-finger gesture pans/pinches the
+ * map — see the hint overlaid on it. Recenter (on the map) and
+ * Open-in-maps (below) stay ordinary one-tap controls outside that
+ * gesture area.
  */
 @Composable
 private fun LocationCard(state: ScooterState) {
