@@ -45,6 +45,7 @@ import com.s1scope.mobile.ble.BleProximityStatus
 import com.s1scope.mobile.ble.BleUnlockClient
 import com.s1scope.mobile.ble.BleUnlockProgress
 import com.s1scope.mobile.data.ble.BleUnlockAuth
+import com.s1scope.mobile.data.ble.BleUnlockProtocol
 import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncedHistoryPaging
 import com.s1scope.mobile.data.sync.SyncedRideGroup
@@ -336,6 +337,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val bleProximityStatus: StateFlow<BleProximityAdvertisingState>
         get() = BleProximityStatus.state
 
+    /**
+     * Lock state reported by the last confirmed BLE command, or null. Fresher
+     * than polling (which only runs on the live screen), so the BLE button
+     * can offer "Lock" right after an unlock. Cleared once telemetry agrees.
+     */
+    var bleLastLockedHint by mutableStateOf<Boolean?>(null)
+        private set
+
+    /** Whether the BLE button should offer Lock: latest known state is unlocked. */
+    val bleActionIsLock: Boolean
+        get() = (bleLastLockedHint ?: scooterState?.locked) == false
+
     // Relay sync form and history.
     var relayHostInput by mutableStateOf("")
     var relayPortInput by mutableStateOf(RelaySyncConfig.DEFAULT_PORT.toString())
@@ -458,6 +471,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // connected" after a successful auto-reconnect.
                 if (state.connected) isAutoConnecting = false
                 scooterState = state.scooterState
+                // Telemetry caught up with the last confirmed BLE command:
+                // drop the hint and follow polling again.
+                if (state.scooterState?.locked != null &&
+                    state.scooterState.locked == bleLastLockedHint
+                ) {
+                    bleLastLockedHint = null
+                }
                 lastPollAt = state.lastPollAt
                 lastPollFailed = state.lastPollFailed
                 activeHost = state.host
@@ -1197,6 +1217,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         bleUnlockJob = viewModelScope.launch {
             val outcome = bleUnlockClient.unlock(secret, locking)
             secret.fill(0)
+            if (outcome is BleUnlockProgress.Done &&
+                outcome.resultCode == BleUnlockProtocol.RESULT_ACCEPTED
+            ) {
+                // Confirmed by the scooter: the button now offers the
+                // opposite action.
+                bleLastLockedHint = locking
+            }
             val message = when (outcome) {
                 is BleUnlockProgress.Done -> outcome.message
                 is BleUnlockProgress.Failed -> outcome.message

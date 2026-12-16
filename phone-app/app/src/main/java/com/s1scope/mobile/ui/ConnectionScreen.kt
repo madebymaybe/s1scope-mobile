@@ -460,7 +460,7 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
                         BleUnlockProgress.Scanning -> "Searching over BLE…"
                         BleUnlockProgress.Connecting -> "Connecting…"
                         BleUnlockProgress.Authenticating -> "Authenticating…"
-                        else -> if (viewModel.scooterState?.locked == false) {
+                        else -> if (viewModel.bleActionIsLock) {
                             "Lock via BLE"
                         } else {
                             "Unlock via BLE"
