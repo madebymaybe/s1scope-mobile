@@ -422,11 +422,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         // BLE unlock: only the saved/not-saved fact is loaded (never the
         // secret value into the form), plus the persisted proximity toggle.
-        // The proximity service is deliberately NOT (re)started here: it
-        // starts only from the user's explicit toggle tap, never from the
-        // background/startup.
         bleSecretSaved = settingsStore.hasBleSecret()
         bleProximityEnabled = settingsStore.isBleProximityEnabled()
+        // The toggle is persisted, but the advertising foreground service is
+        // not sticky: after a phone reboot or process death it is gone while
+        // the toggle still reads "on". Opening the app (a foreground moment)
+        // re-arms it, so the UI never claims proximity is on while nothing
+        // advertises. Still never started from a receiver or the background.
+        rearmProximityAdvertisingIfEnabled()
         viewModelScope.launch {
             bleUnlockClient.state.collect { progress -> bleUnlockProgress = progress }
         }
@@ -1250,6 +1253,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             bleProximityError =
                 "Could not start proximity advertising. See the app log for details."
             AppLog.w(TAG_BLE, "BLE proximity start failed: ${error.message}")
+        }
+    }
+
+    /**
+     * Re-arms proximity advertising when the user left the toggle on but the
+     * foreground service is not running (phone reboot, process death). The
+     * service is not sticky by design, so the persisted toggle alone would
+     * otherwise show "on" while nothing advertises. Called from app open (a
+     * foreground moment); never from a receiver or the background.
+     */
+    private fun rearmProximityAdvertisingIfEnabled() {
+        if (!bleProximityEnabled || !bleSecretSaved) return
+        if (BleProximityStatus.state.value is BleProximityAdvertisingState.Advertising) return
+        try {
+            BleProximityService.start(getApplication())
+            AppLog.i(TAG_BLE, "BLE proximity advertising re-armed on app open")
+        } catch (error: Exception) {
+            bleProximityError =
+                "Could not restart proximity advertising. See the app log for details."
+            AppLog.w(TAG_BLE, "BLE proximity re-arm failed: ${error.message}")
         }
     }
 
