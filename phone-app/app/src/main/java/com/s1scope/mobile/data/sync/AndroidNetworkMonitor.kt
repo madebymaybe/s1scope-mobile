@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.map
 
 /**
  * Default-network changes and kind from [ConnectivityManager].
@@ -21,6 +22,13 @@ import kotlinx.coroutines.flow.callbackFlow
  * [currentKind] asks the platform for the active network's capabilities on
  * demand (and falls back to the last kind the callback reported), so endpoint
  * inputs built between callbacks still see cellular-only as cellular-only.
+ *
+ * Both streams share one callback implementation: [kindChanges] emits the
+ * new kind, and [changes] is exactly that stream mapped to [Unit] — the
+ * emission points (a new default network, a kind-changing capability
+ * update, losing the network) are unchanged, so the relay sync client's
+ * reconnect-on-change behaviour is preserved. Each collector registers its
+ * own platform callback, as before.
  */
 class AndroidNetworkMonitor(context: Context) : NetworkMonitor {
 
@@ -44,19 +52,21 @@ class AndroidNetworkMonitor(context: Context) : NetworkMonitor {
         return kind
     }
 
-    override fun changes(): Flow<Unit> = callbackFlow {
+    /** The historic unit stream: [kindChanges] with the kind dropped. */
+    override fun changes(): Flow<Unit> = kindChanges().map { Unit }
+
+    override fun kindChanges(): Flow<DefaultNetworkKind> = callbackFlow {
         var initialized = false
         var current: Network? = null
         var currentKind: DefaultNetworkKind = DefaultNetworkKind.UNKNOWN
 
-        fun noteKind(network: Network, capabilities: NetworkCapabilities?): DefaultNetworkKind {
-            if (network != current) return currentKind
+        fun noteKind(network: Network, capabilities: NetworkCapabilities?) {
+            if (network != current) return
             val kind = kindOf(capabilities)
             val changed = initialized && kind != currentKind && kind != DefaultNetworkKind.UNKNOWN
             currentKind = kind
             lastKind = kind
-            if (changed) trySend(Unit)
-            return kind
+            if (changed) trySend(kind)
         }
 
         val callback = object : ConnectivityManager.NetworkCallback() {
@@ -81,7 +91,7 @@ class AndroidNetworkMonitor(context: Context) : NetworkMonitor {
                 current = network
                 currentKind = kind
                 lastKind = kind
-                trySend(Unit)
+                trySend(kind)
             }
 
             override fun onCapabilitiesChanged(
@@ -95,7 +105,7 @@ class AndroidNetworkMonitor(context: Context) : NetworkMonitor {
                 if (!initialized || network != current) return
                 current = null
                 lastKind = DefaultNetworkKind.NONE
-                trySend(Unit)
+                trySend(DefaultNetworkKind.NONE)
             }
         }
         try {

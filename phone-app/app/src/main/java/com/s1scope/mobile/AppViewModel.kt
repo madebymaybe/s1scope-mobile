@@ -13,6 +13,9 @@ import com.s1scope.mobile.data.AutoConnectInputs
 import com.s1scope.mobile.data.AutoConnectRules
 import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
+import com.s1scope.mobile.data.NetworkReturnAction
+import com.s1scope.mobile.data.NetworkReturnResumeGate
+import com.s1scope.mobile.data.NetworkReturnSnapshot
 import com.s1scope.mobile.data.PackCapacityResult
 import com.s1scope.mobile.data.PackCapacityRules
 import com.s1scope.mobile.data.RideSample
@@ -27,6 +30,7 @@ import com.s1scope.mobile.data.discovery.DiscoveredScooter
 import com.s1scope.mobile.data.discovery.DiscoveryState
 import com.s1scope.mobile.data.discovery.ScooterDiscovery
 import com.s1scope.mobile.data.sync.AndroidNetworkMonitor
+import com.s1scope.mobile.data.sync.DefaultNetworkKind
 import com.s1scope.mobile.data.sync.RelaySyncClient
 import com.s1scope.mobile.data.sync.RelaySyncConfig
 import com.s1scope.mobile.data.sync.SyncEndpointInputs
@@ -84,6 +88,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // the inputs below) and the startup LAN auto-connect decision, so all
     // three agree on whether the default network is cellular-only.
     private val networkMonitor = AndroidNetworkMonitor(application)
+    // The missing LAN half of a network return: when the default network
+    // comes back to a local kind mid-process, relay sync reselects the local
+    // scooter by itself, but live LAN telemetry only resumed on a lifecycle
+    // resume (and only when a session already existed). This gate decides,
+    // once per regain, whether to auto-connect or just resume polling (see
+    // NetworkReturnResumeGate). Seeded with the startup kind so starting on
+    // Wi-Fi is not mistaken for a regain.
+    private val networkReturnGate = NetworkReturnResumeGate(networkMonitor.currentKind())
     private val relayClient = RelaySyncClient(
         syncRepository,
         config = { relayConfig },
@@ -129,6 +141,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var isConnecting by mutableStateOf(false)
         private set
     var isConnected by mutableStateOf(false)
+        private set
+
+    /**
+     * Mirrors the controller's poll-loop flag: distinct from [isConnected]
+     * because a connected session can be paused (backgrounded idle). The
+     * network-return gate reads the controller's value directly; this
+     * mirror lets the UI/tests tell paused from running too.
+     */
+    var isPolling by mutableStateOf(false)
         private set
 
     /**
@@ -276,6 +297,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // session as connected (the collector below would otherwise flip
         // false -> true a beat later and bounce the telemetry landing).
         isConnected = alreadyConnected
+        isPolling = controller.state.value.polling
         startupDecision = AutoConnectRules.decide(
             AutoConnectInputs(
                 savedHost = saved.host,
@@ -313,6 +335,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             controller.state.collect { state ->
                 isConnected = state.connected
+                isPolling = state.polling
                 // Clear the startup attempt in the same beat as the connected
                 // flag flips, so the UI never sees "attempt finished but not
                 // connected" after a successful auto-reconnect.
@@ -346,6 +369,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // as soon as the row is closed.
         viewModelScope.launch {
             controller.ridesChanged.collect { loadHistory() }
+        }
+
+        // Network-return resume for live LAN telemetry. Relay sync observes
+        // network changes separately (its own Unit stream) and reselects its
+        // endpoint; this collector observes the *kind* so a cellular ->
+        // local return in the same process also resumes the LAN session the
+        // away startup skipped — without waiting for a lifecycle resume
+        // that may never come while the user is already on this screen.
+        // The gate spends one action per regain, so this cannot loop.
+        viewModelScope.launch {
+            networkMonitor.kindChanges().collect { kind ->
+                handleNetworkKindChanged(kind)
+            }
         }
 
         if (startupDecision == AutoConnectDecision.ATTEMPT_RECONNECT) {
@@ -393,6 +429,99 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         AppLog.i(
             TAG_CONNECT,
             "auto-connect attempt host=$host port=$port api_key=${LogMasking.maskApiKey(key)}",
+        )
+        autoConnectJob = connectWithKey(host, port, key, auto = true)
+    }
+
+    /**
+     * Snapshot for the network-return gate, read fresh at decision time:
+     * controller connection/polling come straight from its state (not the
+     * Compose mirrors, which lag a beat behind a synchronous start/pause),
+     * while configured/explicit/in-flight are this ViewModel's own flags.
+     * The saved config is re-read so a re-pair takes effect without a
+     * restart, exactly as for relay endpoint inputs.
+     */
+    private fun networkReturnSnapshot(): NetworkReturnSnapshot {
+        val saved = settingsStore.load()
+        val controllerState = controller.state.value
+        return NetworkReturnSnapshot(
+            isForeground = AppVisibility.isForeground,
+            hasConfiguredSession = hasConfiguredSession,
+            explicitlyDisconnected = explicitlyDisconnected,
+            hasSavedConfig = AutoConnectRules.hasSavedConfig(
+                saved.host,
+                saved.port,
+                saved.apiKey,
+            ),
+            isLanConnected = controllerState.connected,
+            isPolling = controllerState.polling,
+            isAutoConnecting = isAutoConnecting || autoConnectJob?.isActive == true,
+        )
+    }
+
+    /**
+     * One default-network kind change, judged by [networkReturnGate]. Only a
+     * regain the gate has not already spent produces work: a single guarded
+     * auto-connect (reusing the startup attempt's `connectWithKey(auto =
+     * true)` path, including its network-vs-terminal landing semantics) or
+     * a poll-loop resume for a connected-but-paused session.
+     */
+    private fun handleNetworkKindChanged(kind: DefaultNetworkKind) {
+        when (networkReturnGate.onKindChanged(kind, networkReturnSnapshot())) {
+            NetworkReturnAction.AUTO_CONNECT -> {
+                AppLog.i(
+                    TAG_CONNECT,
+                    "network returned to a local kind ($kind); auto-connecting saved LAN session",
+                )
+                attemptAutoConnectOnNetworkReturn()
+            }
+
+            NetworkReturnAction.RESUME_POLLING -> {
+                AppLog.i(
+                    TAG_CONNECT,
+                    "network returned to a local kind ($kind); resuming live telemetry polling",
+                )
+                controller.onAppForegrounded()
+            }
+
+            NetworkReturnAction.NONE -> Unit
+        }
+    }
+
+    /**
+     * The one network-return auto-connect attempt for this regain, against
+     * the saved host/port/API key. Guarded exactly like the startup attempt
+     * (explicit disconnect and an attempt already in flight suppress it;
+     * a cellular flip since the gate fired also stands it down, unless a
+     * live discovery proves the scooter reachable anyway). The gate has
+     * already spent this regain, and an explicit [disconnect] cancels
+     * [autoConnectJob], so a failure here cannot become a retry loop on
+     * this network; the next cellular -> local return re-arms it.
+     */
+    private fun attemptAutoConnectOnNetworkReturn() {
+        if (explicitlyDisconnected || !hasConfiguredSession) return
+        if (isAutoConnecting || autoConnectJob?.isActive == true) return
+        val saved = settingsStore.load()
+        val host = ConnectionSettingsRules.normalizeHost(saved.host)
+        val port = saved.port.takeIf { it in 1..65535 } ?: return
+        val key = ConnectionSettingsRules.normalizeApiKey(saved.apiKey)
+        if (host.isEmpty() || key.isEmpty()) return
+        val hasLiveDiscovery = discovery.state.value.searching &&
+            discovery.state.value.scooters.isNotEmpty()
+        if (networkMonitor.currentKind().isCellularOnly() && !hasLiveDiscovery) {
+            AppLog.i(
+                TAG_CONNECT,
+                "network-return auto-connect stood down: default network is cellular-only again",
+            )
+            return
+        }
+        // Set synchronously (before any composition reads it), mirroring the
+        // startup attempt, so a duplicate regain cannot double-dial.
+        isAutoConnecting = true
+        AppLog.i(
+            TAG_CONNECT,
+            "auto-connect on network return host=$host port=$port " +
+                "api_key=${LogMasking.maskApiKey(key)}",
         )
         autoConnectJob = connectWithKey(host, port, key, auto = true)
     }
@@ -629,10 +758,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * in-process poll loop (paused while backgrounded idle) and promotes
      * the foreground service only if a local ride is active. Never starts
      * the service for a merely-connected idle session.
+     *
+     * Also the foreground half of the network-return gate: a regain that
+     * happened while backgrounded was remembered by the gate and is acted
+     * on here, exactly once — an auto-connect for a configured session
+     * that never got one (the away startup), a poll resume otherwise. With
+     * nothing pending the historic behaviour above is unchanged.
      */
     fun startPolling() {
-        if (!controller.state.value.connected) return
-        controller.onAppForegrounded()
+        when (networkReturnGate.onForeground(networkReturnSnapshot())) {
+            NetworkReturnAction.AUTO_CONNECT -> {
+                AppLog.i(
+                    TAG_CONNECT,
+                    "local network regained while backgrounded; auto-connecting saved LAN session",
+                )
+                attemptAutoConnectOnNetworkReturn()
+            }
+
+            NetworkReturnAction.RESUME_POLLING -> controller.onAppForegrounded()
+
+            NetworkReturnAction.NONE -> {
+                if (controller.state.value.connected) {
+                    controller.onAppForegrounded()
+                }
+            }
+        }
     }
 
     fun disconnect() {
@@ -642,6 +792,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // start lands on the form instead of reconnecting.
         explicitlyDisconnected = true
         hasConfiguredSession = false
+        // Suppresses any remembered background regain too: an explicit
+        // disconnect must never be auto-undone by a network return.
+        networkReturnGate.onExplicitDisconnect()
         autoConnectJob?.cancel()
         autoConnectJob = null
         isAutoConnecting = false

@@ -36,9 +36,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-/** Everything the live screen and the notification render. */
+/**
+ * Everything the live screen and the notification render.
+ *
+ * [polling] mirrors whether the poll job is running: true from
+ * [RideSessionController.startSession] until the job pauses (backgrounded
+ * idle / service stopped idle) or the session disconnects. It is distinct
+ * from [connected] — a session can stay connected (and configured) with
+ * polling paused — which is what lets the ViewModel tell "resume polling"
+ * from "polling already live" on a network return.
+ */
 data class RideSessionState(
     val connected: Boolean = false,
+    val polling: Boolean = false,
     val host: String = "",
     val port: Int = 0,
     val scooterState: ScooterState? = null,
@@ -149,6 +159,7 @@ class RideSessionController private constructor(context: Context) {
         _state.update {
             it.copy(
                 connected = true,
+                polling = true,
                 host = host,
                 port = port,
                 scooterState = initialState ?: it.scooterState,
@@ -195,6 +206,7 @@ class RideSessionController private constructor(context: Context) {
         if (!keepPolling && pollJob != null) {
             pollJob?.cancel()
             pollJob = null
+            _state.update { it.copy(polling = false) }
             AppLog.i(TAG_POLL, "polling paused: service stopped, idle and backgrounded")
         }
         reconcileServiceLifetime("service destroyed")
@@ -212,7 +224,11 @@ class RideSessionController private constructor(context: Context) {
         if (_state.value.connected) {
             val (h, p, k) = synchronized(connectionLock) { Triple(host, port, apiKey) }
             if (h.isNotBlank() && p > 0) {
-                startSession(h, p, k, _state.value.scooterState)
+                // No initial state: the retained sample/lastPollAt stay as
+                // they are, so the UI's freshness check keeps meaning "when
+                // a poll actually landed" until the resumed poll loop's
+                // first poll replaces them (it runs immediately).
+                startSession(h, p, k)
             }
         }
         reconcileServiceLifetime("app foreground")
@@ -234,6 +250,7 @@ class RideSessionController private constructor(context: Context) {
         if (!keepPolling && pollJob != null) {
             pollJob?.cancel()
             pollJob = null
+            _state.update { it.copy(polling = false) }
             AppLog.i(
                 TAG_POLL,
                 "polling paused in background (idle); scooter cache/relay sync continue",
@@ -309,6 +326,7 @@ class RideSessionController private constructor(context: Context) {
         _state.update {
             it.copy(
                 connected = false,
+                polling = false,
                 scooterState = null,
                 lastPollAt = null,
                 lastPollFailed = false,

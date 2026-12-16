@@ -112,7 +112,9 @@ class RideRecordingService : Service() {
                             TAG,
                             "service started host=$host port=$port",
                         )
-                        controller.startSession(host, port, key, current.scooterState)
+                        // No initial state: keep the retained sample and its
+                        // real poll time (see RideSessionController).
+                        controller.startSession(host, port, key)
                     }
                 }
             }

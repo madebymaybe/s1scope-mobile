@@ -51,6 +51,27 @@ fun syncBanner(status: SyncStatus, nowMillis: Long): String? {
     return "$state $retry"
 }
 
+/**
+ * How old the last live poll may be while the card still claims a live,
+ * streaming LAN session. Polling runs every ~2s while live, so ~10s allows
+ * several missed/failed beats of slack without calling a stale sample
+ * "streaming" (the reported bug: local *sync* connectivity was shown as
+ * live streaming while no poll had ever landed in this process).
+ */
+const val LIVE_TELEMETRY_MAX_AGE_MS: Long = 10_000L
+
+/** True only for a present sample whose poll landed within [LIVE_TELEMETRY_MAX_AGE_MS]. */
+fun hasFreshLiveSample(
+    hasScooterSample: Boolean,
+    lastPollAtMillis: Long?,
+    nowMillis: Long,
+    lastPollFailed: Boolean,
+): Boolean {
+    if (!hasScooterSample || lastPollFailed) return false
+    val polledAt = lastPollAtMillis ?: return false
+    return nowMillis - polledAt in 0..LIVE_TELEMETRY_MAX_AGE_MS
+}
+
 /** Tone of the telemetry connection pill, mapped to theme colours by the card. */
 enum class TelemetryConnectionTone { SUCCESS, WARNING, INFO, ERROR }
 
@@ -64,7 +85,11 @@ data class TelemetryConnectionPresentation(
 /**
  * Connection-card state for the telemetry (home) screen.
  *
- * LAN-live states keep their historic labels ("Connected · streaming" etc.).
+ * LAN-live states keep their historic labels ("Connected · streaming" etc.),
+ * but only with a *fresh live sample* ([hasFreshLiveSample]): sync-transport
+ * connectivity alone (relay sync reselecting the local scooter after a
+ * network return, before any LAN poll has landed) must never read as live
+ * streaming — it reads "Local sync connected · waiting for live data".
  * When the LAN link is not live — the user is away from the scooter network,
  * typically on cellular — the card follows the relay sync state instead:
  * "Away · relay syncing" while the relay stream is authenticated,
@@ -81,8 +106,17 @@ fun telemetryConnectionPresentation(
     telemetryStatus: String?,
     syncStatus: SyncStatus,
     hasConfiguredSession: Boolean,
+    hasScooterSample: Boolean = false,
+    lastPollAtMillis: Long? = null,
+    nowMillis: Long = 0L,
 ): TelemetryConnectionPresentation {
-    val lanLive = isLanConnected && !lastPollFailed
+    val freshLiveSample = hasFreshLiveSample(
+        hasScooterSample = hasScooterSample,
+        lastPollAtMillis = lastPollAtMillis,
+        nowMillis = nowMillis,
+        lastPollFailed = lastPollFailed,
+    )
+    val lanLive = isLanConnected && freshLiveSample
     val relaySyncing =
         syncStatus.connected && syncStatus.transportKind == SyncTransportKind.RELAY
     val localSyncing =
@@ -107,10 +141,23 @@ fun telemetryConnectionPresentation(
                 tone = TelemetryConnectionTone.INFO,
             )
 
-        localSyncing ->
+        localSyncing && freshLiveSample ->
+            // A fresh sample still in hand (e.g. the LAN flag lagging the
+            // sync transport's reconnect) may honestly read as streaming.
             TelemetryConnectionPresentation(
                 "Connected · streaming",
                 tone = TelemetryConnectionTone.SUCCESS,
+            )
+
+        localSyncing ->
+            // Local *sync* is authenticated but no live LAN poll has landed
+            // (or the last one is stale/failed): say exactly that, instead
+            // of claiming streaming over a "Waiting for scooter data…" body.
+            TelemetryConnectionPresentation(
+                "Local sync connected · waiting for live data",
+                detail = "Local sync is connected, but live telemetry has not " +
+                    "arrived yet. Reconnecting live telemetry…",
+                tone = TelemetryConnectionTone.INFO,
             )
 
         isAutoConnecting ->

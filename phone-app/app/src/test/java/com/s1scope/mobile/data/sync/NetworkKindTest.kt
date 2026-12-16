@@ -90,6 +90,20 @@ class NetworkKindTest {
     }
 
     @Test
+    fun `only wifi ethernet and vpn are local-likely`() {
+        // UNKNOWN is deliberately excluded: it proves nothing about LAN
+        // reachability, so a network *return* must not dial on it.
+        val local = setOf(
+            DefaultNetworkKind.WIFI,
+            DefaultNetworkKind.ETHERNET,
+            DefaultNetworkKind.VPN,
+        )
+        DefaultNetworkKind.entries.forEach { kind ->
+            assertEquals("kind=$kind", kind in local, kind.isLocalLikely())
+        }
+    }
+
+    @Test
     fun `the none monitor reports unknown so historic local-first behaviour is preserved`() {
         assertEquals(DefaultNetworkKind.UNKNOWN, NetworkMonitor.None.currentKind())
     }

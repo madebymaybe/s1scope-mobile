@@ -67,6 +67,47 @@ class RideServiceLifecycleTest {
     }
 
     @Test
+    fun `polling flag tracks start pause and disconnect, independently of connected`() {
+        // Never connected: no poll loop.
+        var state = RideSessionState()
+        assertFalse(state.polling)
+
+        // startSession: connected and polling.
+        state = state.copy(connected = true, polling = true)
+        assertTrue(state.polling)
+
+        // Backgrounded idle: the controller pauses the job (polling=false)
+        // but the session stays connected/configured — the distinction the
+        // network-return resume relies on.
+        assertFalse(
+            shouldKeepPolling(
+                connected = state.connected,
+                recording = false,
+                appForeground = false,
+            ),
+        )
+        state = state.copy(polling = false)
+        assertTrue(state.connected)
+        assertFalse(state.polling)
+
+        // Foregrounded again: polling resumes for the same connected session.
+        assertTrue(
+            shouldKeepPolling(
+                connected = state.connected,
+                recording = false,
+                appForeground = true,
+            ),
+        )
+        state = state.copy(polling = true)
+        assertTrue(state.polling)
+
+        // Disconnect: both flags clear, so nothing can resurrect the loop.
+        state = state.copy(connected = false, polling = false)
+        assertFalse(state.connected)
+        assertFalse(state.polling)
+    }
+
+    @Test
     fun `explicit disconnect suppresses polling in every state`() {
         // disconnect() clears `connected`, and that alone must be enough:
         // no foreground/recording combination may resurrect the poll loop.

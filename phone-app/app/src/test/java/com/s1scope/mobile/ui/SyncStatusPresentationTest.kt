@@ -5,6 +5,7 @@ import com.s1scope.mobile.data.sync.SyncPhase
 import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncTransportKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -107,6 +108,11 @@ class SyncStatusPresentationTest {
         telemetryStatus: String? = "active",
         syncStatus: SyncStatus = SyncStatus(),
         hasConfiguredSession: Boolean = true,
+        // By default a sample landed 1s ago: genuinely live. Tests for the
+        // no-live-sample states pass these explicitly.
+        hasScooterSample: Boolean = true,
+        lastPollAtMillis: Long? = NOW_MILLIS - 1_000L,
+        nowMillis: Long = NOW_MILLIS,
     ) = telemetryConnectionPresentation(
         isLanConnected = isLanConnected,
         isAutoConnecting = isAutoConnecting,
@@ -114,6 +120,9 @@ class SyncStatusPresentationTest {
         telemetryStatus = telemetryStatus,
         syncStatus = syncStatus,
         hasConfiguredSession = hasConfiguredSession,
+        hasScooterSample = hasScooterSample,
+        lastPollAtMillis = lastPollAtMillis,
+        nowMillis = nowMillis,
     )
 
     private val relaySyncing = SyncStatus(
@@ -123,6 +132,15 @@ class SyncStatusPresentationTest {
         transportKind = SyncTransportKind.RELAY,
         endpointHost = "95.135.166.158",
         endpointPort = 50051,
+    )
+
+    private val localSyncing = SyncStatus(
+        running = true,
+        connected = true,
+        phase = SyncPhase.SYNCING,
+        transportKind = SyncTransportKind.LOCAL_SCOOTER,
+        endpointHost = "192.168.1.42",
+        endpointPort = 50052,
     )
 
     @Test
@@ -239,5 +257,151 @@ class SyncStatusPresentationTest {
             "Relay · 95.135.166.158:50051",
             syncStatusItems(status, nowMillis = 0).first { it.label == "Transport" }.value,
         )
+    }
+
+    // --- telemetry header requires a fresh live sample -----------------------
+    //
+    // The reported bug: relay sync reselecting the local scooter after a
+    // Wi-Fi return authenticated the sync stream while no LAN poll had ever
+    // landed in this process (away startup), yet the card claimed
+    // "Connected · streaming" over a "Waiting for scooter data…" body.
+
+    @Test
+    fun `local sync connected without any live sample waits for live data`() {
+        val card = telemetry(
+            isLanConnected = false,
+            telemetryStatus = null,
+            syncStatus = localSyncing,
+            hasScooterSample = false,
+            lastPollAtMillis = null,
+        )
+
+        assertEquals("Local sync connected · waiting for live data", card.label)
+        assertNotEquals(TelemetryConnectionTone.SUCCESS, card.tone)
+        assertTrue(card.detail!!.contains("Reconnecting live telemetry"))
+    }
+
+    @Test
+    fun `local sync connected with a sample but no poll time waits for live data`() {
+        val card = telemetry(
+            isLanConnected = false,
+            telemetryStatus = null,
+            syncStatus = localSyncing,
+            hasScooterSample = true,
+            lastPollAtMillis = null,
+        )
+
+        assertEquals("Local sync connected · waiting for live data", card.label)
+        assertNotEquals(TelemetryConnectionTone.SUCCESS, card.tone)
+    }
+
+    @Test
+    fun `local sync connected with a stale sample waits for live data`() {
+        val card = telemetry(
+            isLanConnected = true,
+            telemetryStatus = "active",
+            syncStatus = localSyncing,
+            hasScooterSample = true,
+            lastPollAtMillis = NOW_MILLIS - LIVE_TELEMETRY_MAX_AGE_MS - 1L,
+        )
+
+        assertEquals("Local sync connected · waiting for live data", card.label)
+        assertNotEquals(TelemetryConnectionTone.SUCCESS, card.tone)
+    }
+
+    @Test
+    fun `a failed last poll is never streaming even over local sync`() {
+        val card = telemetry(
+            isLanConnected = true,
+            lastPollFailed = true,
+            telemetryStatus = "active",
+            syncStatus = localSyncing,
+            hasScooterSample = true,
+            lastPollAtMillis = NOW_MILLIS - 1_000L,
+        )
+
+        assertEquals("Local sync connected · waiting for live data", card.label)
+        assertNotEquals(TelemetryConnectionTone.SUCCESS, card.tone)
+    }
+
+    @Test
+    fun `a sample exactly at the freshness boundary still streams`() {
+        val card = telemetry(
+            isLanConnected = true,
+            telemetryStatus = "active",
+            syncStatus = localSyncing,
+            hasScooterSample = true,
+            lastPollAtMillis = NOW_MILLIS - LIVE_TELEMETRY_MAX_AGE_MS,
+        )
+
+        assertEquals("Connected · streaming", card.label)
+        assertEquals(TelemetryConnectionTone.SUCCESS, card.tone)
+    }
+
+    @Test
+    fun `lan connected with a stale sample does not claim streaming or waiting-for-data`() {
+        // LAN-live labels (streaming / vehicle asleep / waiting for data)
+        // all require the fresh sample; with local sync up the honest
+        // waiting label is what remains.
+        val card = telemetry(
+            isLanConnected = true,
+            telemetryStatus = "vehicle_asleep",
+            syncStatus = localSyncing,
+            hasScooterSample = true,
+            lastPollAtMillis = NOW_MILLIS - LIVE_TELEMETRY_MAX_AGE_MS - 1L,
+        )
+
+        assertNotEquals("Connected · streaming", card.label)
+        assertNotEquals("Connected · vehicle asleep", card.label)
+        assertNotEquals("Connected · waiting for data", card.label)
+        assertEquals("Local sync connected · waiting for live data", card.label)
+    }
+
+    @Test
+    fun `freshness helper requires a present recent unfailed sample`() {
+        assertTrue(
+            hasFreshLiveSample(
+                hasScooterSample = true,
+                lastPollAtMillis = NOW_MILLIS - LIVE_TELEMETRY_MAX_AGE_MS,
+                nowMillis = NOW_MILLIS,
+                lastPollFailed = false,
+            )
+        )
+        assertFalse(
+            hasFreshLiveSample(
+                hasScooterSample = false,
+                lastPollAtMillis = NOW_MILLIS,
+                nowMillis = NOW_MILLIS,
+                lastPollFailed = false,
+            )
+        )
+        assertFalse(
+            hasFreshLiveSample(
+                hasScooterSample = true,
+                lastPollAtMillis = null,
+                nowMillis = NOW_MILLIS,
+                lastPollFailed = false,
+            )
+        )
+        assertFalse(
+            hasFreshLiveSample(
+                hasScooterSample = true,
+                lastPollAtMillis = NOW_MILLIS - LIVE_TELEMETRY_MAX_AGE_MS - 1L,
+                nowMillis = NOW_MILLIS,
+                lastPollFailed = false,
+            )
+        )
+        assertFalse(
+            hasFreshLiveSample(
+                hasScooterSample = true,
+                lastPollAtMillis = NOW_MILLIS,
+                nowMillis = NOW_MILLIS,
+                lastPollFailed = true,
+            )
+        )
+    }
+
+    private companion object {
+        const val NOW_MILLIS = 100_000L
     }
 }

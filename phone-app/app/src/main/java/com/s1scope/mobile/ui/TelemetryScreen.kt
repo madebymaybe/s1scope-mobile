@@ -23,8 +23,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -36,6 +40,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.ScooterLocationUri
 import com.s1scope.mobile.data.ScooterState
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,10 +120,24 @@ fun TelemetryScreen(
 private fun ConnectionCard(viewModel: AppViewModel) {
     val state = viewModel.scooterState
     val syncStatus by viewModel.syncStatus.collectAsState()
+    // Freshness is evaluated against the clock, so tick (only while a
+    // sample could still age out of the freshness window) to let a stale
+    // "streaming" label drop to the waiting state even when nothing else
+    // recomposes. A new poll restarts the effect with its timestamp.
+    var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    val lastPollAt = viewModel.lastPollAt
+    LaunchedEffect(lastPollAt) {
+        val polledAt = lastPollAt ?: return@LaunchedEffect
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            if (nowMillis - polledAt > LIVE_TELEMETRY_MAX_AGE_MS) break
+            delay(1_000L)
+        }
+    }
     // Pure presentation (SyncStatusPresentation): LAN-live keeps the historic
-    // labels; away from the scooter network the card follows relay sync
-    // ("Away · relay syncing" / "… reconnecting") with last-known values,
-    // instead of a scary LAN error.
+    // labels (only with a fresh live sample); away from the scooter network
+    // the card follows relay sync ("Away · relay syncing" / "…
+    // reconnecting") with last-known values, instead of a scary LAN error.
     val presentation = telemetryConnectionPresentation(
         isLanConnected = viewModel.isConnected,
         isAutoConnecting = viewModel.isAutoConnecting,
@@ -126,6 +145,9 @@ private fun ConnectionCard(viewModel: AppViewModel) {
         telemetryStatus = state?.telemetryStatus,
         syncStatus = syncStatus,
         hasConfiguredSession = viewModel.hasConfiguredSession,
+        hasScooterSample = state != null,
+        lastPollAtMillis = lastPollAt,
+        nowMillis = nowMillis,
     )
     val color = when (presentation.tone) {
         TelemetryConnectionTone.SUCCESS -> Color(0xFF1B8A5A)

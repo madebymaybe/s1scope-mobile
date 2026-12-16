@@ -2,6 +2,7 @@ package com.s1scope.mobile.data.sync
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import java.io.Closeable
 
 /**
@@ -34,6 +35,18 @@ enum class DefaultNetworkKind {
 
     /** True when a saved private-LAN host cannot be reached on this network. */
     fun isCellularOnly(): Boolean = this == CELLULAR
+
+    /**
+     * True when this kind proves a local network the scooter LAN may be
+     * reachable on: Wi-Fi/Ethernet are local by definition, and a VPN may
+     * route to the scooter LAN. Deliberately excludes [UNKNOWN]: an
+     * unrecognised transport proves nothing about reachability, so a network
+     * *return* to a local network is only acted on once the kind is proven.
+     * ([UNKNOWN] keeps the historic local-first behaviour at cold start,
+     * where the startup decision is taken once instead.)
+     */
+    fun isLocalLikely(): Boolean =
+        this == WIFI || this == ETHERNET || this == VPN
 
     companion object {
         /**
@@ -74,7 +87,9 @@ enum class DefaultNetworkKind {
  * exactly as long as the reconnect loop. [currentKind] is a cheap synchronous
  * read used when (re)building endpoint inputs for each attempt; the default
  * implementation reports [DefaultNetworkKind.UNKNOWN] (historic behaviour:
- * local-first).
+ * local-first). [kindChanges] carries the new kind itself for consumers that
+ * react to a return to a local network, without disturbing [changes] (the
+ * relay sync client consumes that one).
  */
 interface NetworkMonitor : Closeable {
 
@@ -84,6 +99,18 @@ interface NetworkMonitor : Closeable {
      * something changed matters, not how many callbacks fired.
      */
     fun changes(): Flow<Unit>
+
+    /**
+     * Emits the kind of the default network once per change, for consumers
+     * that must tell *where* the network went (cellular -> Wi-Fi is a LAN
+     * regain; Wi-Fi -> cellular is not) rather than merely that it changed.
+     * The default derives the kind from [currentKind] at each [changes]
+     * emission, keeping existing monitors working; implementations that are
+     * handed the kind by the platform callback (Android) override this with
+     * the callback's own value. Emissions may repeat a kind; consumers that
+     * need transitions dedupe themselves (see `NetworkReturnResumeGate`).
+     */
+    fun kindChanges(): Flow<DefaultNetworkKind> = changes().map { currentKind() }
 
     /** Kind of the default network right now, or [DefaultNetworkKind.UNKNOWN] when it cannot be known. */
     fun currentKind(): DefaultNetworkKind = DefaultNetworkKind.UNKNOWN
