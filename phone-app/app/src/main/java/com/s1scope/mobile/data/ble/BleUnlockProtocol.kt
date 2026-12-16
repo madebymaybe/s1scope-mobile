@@ -10,7 +10,11 @@ import java.util.UUID
  * breaks interoperability. Phase 1 on the scooter is log-only, so a
  * well-formed, authenticated request normally yields result code 5
  * ([RESULT_ACTUATOR_NOT_IMPLEMENTED]) — never a claim that the vehicle
- * actually unlocked.
+ * actually unlocked. Newer actuating scooter builds instead return code 1
+ * ([RESULT_ACCEPTED], accepted/confirmed), code 7
+ * ([RESULT_VEHICLE_COMMAND_SEND_FAILED], nothing unlocked) or code 8
+ * ([RESULT_DISPATCHED_UNCONFIRMED], dispatched but unconfirmed); code 5 is
+ * kept unchanged for backward compatibility with log-only builds.
  */
 object BleUnlockProtocol {
     /** GATT service advertised by the scooter for connection unlock. */
@@ -47,6 +51,12 @@ object BleUnlockProtocol {
     const val RESULT_ACTUATOR_NOT_IMPLEMENTED = 5
     const val RESULT_MALFORMED = 6
 
+    /** Scooter received the request but sending the vehicle command failed. */
+    const val RESULT_VEHICLE_COMMAND_SEND_FAILED = 7
+
+    /** Command dispatched, but the vehicle did not report unlocked afterwards. */
+    const val RESULT_DISPATCHED_UNCONFIRMED = 8
+
     /** The 33-byte command payload: `0x01 || proof`. */
     fun buildCommandPayload(proof: ByteArray): ByteArray {
         require(proof.size == BleUnlockAuth.PROOF_BYTES) {
@@ -56,17 +66,32 @@ object BleUnlockProtocol {
     }
 
     /**
+     * Whether [code] is a Done (accepted/logged) result for the client
+     * progress mapping in `BleUnlockClient`. Only code 1 (accepted and
+     * confirmed by the scooter) and code 5 (authenticated and logged by a
+     * log-only build) are Done. Every other code — including 7 (vehicle
+     * command send failed, nothing unlocked) and 8 (command dispatched but
+     * unconfirmed) — is deliberately not Done: the client maps those to
+     * Failed, so an unconfirmed or failed actuation is never presented as
+     * an unlocked-claiming success.
+     */
+    fun isDoneResultCode(code: Int): Boolean =
+        code == RESULT_ACCEPTED || code == RESULT_ACTUATOR_NOT_IMPLEMENTED
+
+    /**
      * User-facing message for a scooter result code. Pure function so the
      * mapping is unit-testable and stays honest about the log-only phase:
      * code 5 means the scooter authenticated and *logged* the request —
      * actuation is not implemented yet, so the vehicle did not unlock.
+     * Code 5 is kept as-is for log-only builds; actuating builds use codes
+     * 1, 7 and 8 above.
      */
     fun messageForResultCode(code: Int): String = when (code) {
         RESULT_IDLE ->
             "No unlock result yet (the scooter reported idle)."
 
         RESULT_ACCEPTED ->
-            "Accepted — the scooter accepted the unlock request."
+            "Accepted and confirmed — the scooter accepted the unlock request and confirmed it."
 
         RESULT_AUTH_FAILED ->
             "Authentication failed — check that the BLE secret matches the scooter's secret."
@@ -86,6 +111,14 @@ object BleUnlockProtocol {
 
         RESULT_MALFORMED ->
             "Malformed request — the scooter could not parse the unlock request (protocol error)."
+
+        RESULT_VEHICLE_COMMAND_SEND_FAILED ->
+            "Scooter received your request but sending the vehicle command failed. " +
+                "Nothing was unlocked; check S1Scope Node's BLE status for the error."
+
+        RESULT_DISPATCHED_UNCONFIRMED ->
+            "Scooter sent the unlock command but the vehicle did not report unlocked " +
+                "afterwards. Check the scooter before assuming it is locked/unlocked."
 
         else ->
             "Unexpected result from the scooter (code $code)."

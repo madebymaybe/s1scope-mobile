@@ -34,6 +34,14 @@ import kotlin.coroutines.resume
  * well-formed, authenticated request ([BleUnlockProtocol.RESULT_ACCEPTED]
  * or [BleUnlockProtocol.RESULT_ACTUATOR_NOT_IMPLEMENTED] in the log-only
  * phase); every rejection or local failure is [Failed] with a message.
+ * Decision for the actuating-build codes: 7
+ * ([BleUnlockProtocol.RESULT_VEHICLE_COMMAND_SEND_FAILED], nothing
+ * unlocked) and 8 ([BleUnlockProtocol.RESULT_DISPATCHED_UNCONFIRMED],
+ * dispatched but unconfirmed) are [Failed] — done-with-error semantics
+ * consistent with the existing rejection codes — never [Done], so neither
+ * is presented as an unlocked-claiming success. The classification itself
+ * lives in [BleUnlockProtocol.isDoneResultCode] so it is unit-testable
+ * without GATT/Android glue.
  */
 sealed interface BleUnlockProgress {
     data object Idle : BleUnlockProgress
@@ -44,7 +52,10 @@ sealed interface BleUnlockProgress {
     /** The scooter answered; [message] explains the result code honestly. */
     data class Done(val message: String, val resultCode: Int) : BleUnlockProgress
 
-    /** Local failure, timeout, or a scooter rejection (codes 0/2/3/4/6). */
+    /**
+     * Local failure, timeout, or a scooter rejection / unconfirmed result
+     * (codes 0/2/3/4/6/7/8 and unknown codes).
+     */
     data class Failed(val message: String) : BleUnlockProgress
 }
 
@@ -305,12 +316,12 @@ class BleUnlockClient(context: Context) {
             val code = statusBytes[0].toInt() and 0xff
             val message = BleUnlockProtocol.messageForResultCode(code)
             AppLog.i(TAG, "BLE unlock: scooter result code $code")
-            return if (
-                code == BleUnlockProtocol.RESULT_ACCEPTED ||
-                code == BleUnlockProtocol.RESULT_ACTUATOR_NOT_IMPLEMENTED
-            ) {
-                // Code 5 in the log-only phase: authenticated and logged, but
-                // NOT unlocked — the message says exactly that.
+            return if (BleUnlockProtocol.isDoneResultCode(code)) {
+                // Only codes 1 (accepted/confirmed) and 5 (log-only:
+                // authenticated and logged, but NOT unlocked — the message
+                // says exactly that) reach Done. Codes 7 (vehicle command
+                // send failed) and 8 (dispatched but unconfirmed) fall
+                // through to Failed below, like every other rejection.
                 val done = BleUnlockProgress.Done(message, code)
                 _state.value = done
                 done

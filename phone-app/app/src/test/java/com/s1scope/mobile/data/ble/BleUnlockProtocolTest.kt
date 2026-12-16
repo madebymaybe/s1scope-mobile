@@ -63,7 +63,7 @@ class BleUnlockProtocolTest {
             BleUnlockProtocol.messageForResultCode(0),
         )
         assertEquals(
-            "Accepted — the scooter accepted the unlock request.",
+            "Accepted and confirmed — the scooter accepted the unlock request and confirmed it.",
             BleUnlockProtocol.messageForResultCode(1),
         )
         assertTrue(
@@ -95,6 +95,68 @@ class BleUnlockProtocolTest {
     }
 
     @Test
+    fun `code 7 says the vehicle command send failed and nothing was unlocked`() {
+        assertEquals(7, BleUnlockProtocol.RESULT_VEHICLE_COMMAND_SEND_FAILED)
+        val message = BleUnlockProtocol.messageForResultCode(7)
+        assertEquals(
+            "Scooter received your request but sending the vehicle command failed. " +
+                "Nothing was unlocked; check S1Scope Node's BLE status for the error.",
+            message,
+        )
+        // Must never claim the vehicle unlocked.
+        assertTrue(message.contains("Nothing was unlocked"))
+        assertFalse(message.contains("has unlocked"))
+        assertFalse(message.contains("vehicle is unlocked"))
+        assertFalse(message.contains("unlocked —"))
+    }
+
+    @Test
+    fun `code 8 says dispatched but unconfirmed and claims no unlocked state`() {
+        assertEquals(8, BleUnlockProtocol.RESULT_DISPATCHED_UNCONFIRMED)
+        val message = BleUnlockProtocol.messageForResultCode(8)
+        assertEquals(
+            "Scooter sent the unlock command but the vehicle did not report unlocked " +
+                "afterwards. Check the scooter before assuming it is locked/unlocked.",
+            message,
+        )
+        // Reserved for dispatched-but-unconfirmed: explicitly unverified,
+        // never an unlocked-claiming message.
+        assertTrue(message.contains("did not report unlocked"))
+        assertFalse(message.contains("has unlocked"))
+        assertFalse(message.contains("vehicle is unlocked"))
+        assertFalse(message.contains("unlocked —"))
+        assertFalse(message.contains("now unlocked"))
+    }
+
+    @Test
+    fun `only codes 1 and 5 are Done - codes 7 and 8 are Failed in the client mapping`() {
+        // BleUnlockClient maps isDoneResultCode -> Done, everything else ->
+        // Failed. Codes 7/8 must stay Failed (done-with-error), never Done.
+        assertTrue(BleUnlockProtocol.isDoneResultCode(1))
+        assertTrue(BleUnlockProtocol.isDoneResultCode(5))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(0))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(2))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(3))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(4))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(6))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(7))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(8))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(99))
+        assertFalse(BleUnlockProtocol.isDoneResultCode(-1))
+        // Same check via the named constants the scooter emits.
+        assertFalse(
+            BleUnlockProtocol.isDoneResultCode(
+                BleUnlockProtocol.RESULT_VEHICLE_COMMAND_SEND_FAILED,
+            ),
+        )
+        assertFalse(
+            BleUnlockProtocol.isDoneResultCode(
+                BleUnlockProtocol.RESULT_DISPATCHED_UNCONFIRMED,
+            ),
+        )
+    }
+
+    @Test
     fun `unknown codes are reported honestly with the code`() {
         assertTrue(BleUnlockProtocol.messageForResultCode(99).contains("99"))
         assertTrue(BleUnlockProtocol.messageForResultCode(255).contains("255"))
@@ -103,7 +165,7 @@ class BleUnlockProtocolTest {
 
     @Test
     fun `every known code has a distinct message`() {
-        val messages = (0..6).map(BleUnlockProtocol::messageForResultCode)
-        assertEquals(7, messages.toSet().size)
+        val messages = (0..8).map(BleUnlockProtocol::messageForResultCode)
+        assertEquals(9, messages.toSet().size)
     }
 }
