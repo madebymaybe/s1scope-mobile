@@ -30,6 +30,11 @@ class ScooterApiTest {
     @Volatile private var stateStatus: Int = 200
     @Volatile private var stateBody: String = """{"connected":true,"speed_kmh":21.5}"""
 
+    private val lastBleSecretApiKey = AtomicReference<String?>(null)
+    @Volatile private var bleSecretStatus: Int = 200
+    @Volatile private var bleSecretBody: String =
+        """{"ble_secret_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}"""
+
     @Before
     fun setUp() {
         server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
@@ -42,6 +47,12 @@ class ScooterApiTest {
             lastApiKey.set(exchange.requestHeaders.getFirst("x-api-key"))
             val body = stateBody.toByteArray()
             exchange.sendResponseHeaders(stateStatus, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/ble-secret") { exchange ->
+            lastBleSecretApiKey.set(exchange.requestHeaders.getFirst("x-api-key"))
+            val body = bleSecretBody.toByteArray()
+            exchange.sendResponseHeaders(bleSecretStatus, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
         }
         server.createContext("/api/v1/pair") { exchange ->
@@ -94,6 +105,33 @@ class ScooterApiTest {
         stateBody = "not json"
         val result = api.state("127.0.0.1", port, "key")
         assertTrue(result is ApiResult.NetworkError)
+    }
+
+    @Test
+    fun `bleSecret sends the api key header and maps the fetched secret`() {
+        val result = api.bleSecret("127.0.0.1", port, "key-123")
+        assertTrue(result is ApiResult.Success)
+        assertEquals(
+            BleSecretFetchResult.Success(
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            ),
+            (result as ApiResult.Success).value,
+        )
+        assertEquals("key-123", lastBleSecretApiKey.get())
+    }
+
+    @Test
+    fun `bleSecret maps 404 to not provisioned`() {
+        bleSecretStatus = 404
+        bleSecretBody = """{"detail":"no BLE secret provisioned"}"""
+
+        val result = api.bleSecret("127.0.0.1", port, "key-123")
+
+        assertTrue(result is ApiResult.Success)
+        assertEquals(
+            BleSecretFetchResult.NotProvisioned,
+            (result as ApiResult.Success).value,
+        )
     }
 
     @Test

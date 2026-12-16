@@ -330,6 +330,11 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
     val unlockBusy = progress is BleUnlockProgress.Scanning ||
         progress is BleUnlockProgress.Connecting ||
         progress is BleUnlockProgress.Authenticating
+    // The connection form is seeded from the saved LAN settings (and updated
+    // by pair/connect), so its host/API key presence is the saved-settings
+    // presence the LAN fetch needs.
+    val hasLanConnectionSettings =
+        viewModel.hostInput.isNotBlank() && viewModel.apiKeyInput.isNotBlank()
     val proximityState by viewModel.bleProximityStatus.collectAsState()
 
     Card(Modifier.fillMaxWidth()) {
@@ -397,6 +402,44 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
                 ) {
                     Text("Clear secret")
                 }
+            }
+
+            Button(
+                onClick = viewModel::fetchBleSecretFromScooter,
+                enabled = hasLanConnectionSettings && !viewModel.isFetchingBleSecret,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (viewModel.isFetchingBleSecret) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Fetching secret…")
+                } else {
+                    Text("Fetch secret from scooter (LAN)")
+                }
+            }
+            when {
+                viewModel.bleSecretFetchError != null -> Text(
+                    viewModel.bleSecretFetchError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                viewModel.bleSecretFetchMessage != null -> Text(
+                    viewModel.bleSecretFetchMessage.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                !hasLanConnectionSettings && !viewModel.isFetchingBleSecret -> Text(
+                    "Fill the scooter host and API key in the connection settings above " +
+                        "(or pair first) to fetch the secret over the LAN. Manual paste " +
+                        "above still works.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> Unit
             }
 
             Button(

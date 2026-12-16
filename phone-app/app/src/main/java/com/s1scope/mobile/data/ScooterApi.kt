@@ -1,5 +1,6 @@
 package com.s1scope.mobile.data
 
+import com.s1scope.mobile.data.ble.BleUnlockAuth
 import com.s1scope.mobile.log.AppLog
 import com.s1scope.mobile.log.LogMasking
 import java.io.IOException
@@ -44,10 +45,66 @@ object PairingResponse {
 }
 
 /**
+ * Outcome of `GET /api/v1/ble-secret`, mapped purely from the HTTP status
+ * code and response body (see [BleSecretResponse]). Transport failures never
+ * reach this type: they stay [ApiResult.NetworkError] at the caller.
+ *
+ * [Success.secretHex] is the scooter's BLE secret as normalised lowercase
+ * hex. It is a shared secret: callers must never log or display it, only
+ * persist it (via `SettingsStore.saveBleSecretHex`) and wipe parsed copies.
+ */
+sealed interface BleSecretFetchResult {
+    /** 200 with a valid 64-hex `ble_secret_hex` field. */
+    data class Success(val secretHex: String) : BleSecretFetchResult
+
+    /** 404: the scooter has no BLE secret provisioned yet. */
+    data object NotProvisioned : BleSecretFetchResult
+
+    /** 401: the scooter rejected the API key. */
+    data object Unauthorized : BleSecretFetchResult
+
+    /** 200 whose body is not JSON, lacks the field, or fails hex validation. */
+    data object InvalidResponse : BleSecretFetchResult
+
+    /** Any other HTTP status. */
+    data class HttpError(val status: Int) : BleSecretFetchResult
+}
+
+/**
+ * Pure mapping for `GET /api/v1/ble-secret` responses, kept free of the HTTP
+ * transport so the scooter contract can be pinned in unit tests:
+ *
+ * - 200 `{"ble_secret_hex":"<64 hex>"}` -> [BleSecretFetchResult.Success]
+ *   with the secret validated by [BleUnlockAuth.parseSecretHex] and
+ *   normalised to lowercase hex; anything else on a 200 (malformed JSON,
+ *   missing/blank field, invalid hex) -> [BleSecretFetchResult.InvalidResponse]
+ * - 404 -> [BleSecretFetchResult.NotProvisioned]
+ * - 401 -> [BleSecretFetchResult.Unauthorized]
+ * - anything else -> [BleSecretFetchResult.HttpError] with the status code
+ */
+object BleSecretResponse {
+    fun map(status: Int, body: String): BleSecretFetchResult {
+        if (status == 401) return BleSecretFetchResult.Unauthorized
+        if (status == 404) return BleSecretFetchResult.NotProvisioned
+        if (status != 200) return BleSecretFetchResult.HttpError(status)
+        val raw = try {
+            JSONObject(body).optString("ble_secret_hex")
+        } catch (_: JSONException) {
+            return BleSecretFetchResult.InvalidResponse
+        }
+        val parsed = BleUnlockAuth.parseSecretHex(raw)
+            ?: return BleSecretFetchResult.InvalidResponse
+        val secretHex = BleUnlockAuth.formatSecretHex(parsed)
+        parsed.fill(0)
+        return BleSecretFetchResult.Success(secretHex)
+    }
+}
+
+/**
  * Read-only client for the scooter's LAN API.
  *
- * Only GET /health, GET /state and POST /pair are implemented. There is no
- * command/write endpoint on purpose.
+ * Only GET /health, GET /state, GET /ble-secret and POST /pair are
+ * implemented. There is no command/write endpoint on purpose.
  */
 class ScooterApi(
     private val connectTimeoutMs: Int = 4_000,
@@ -183,6 +240,40 @@ class ScooterApi(
             is ApiResult.NetworkError -> response
         }
     }
+
+    /**
+     * Fetches the scooter's BLE secret over the LAN:
+     * `GET /api/v1/ble-secret` with the saved API key as `x-api-key`, exactly
+     * like [state]. The response body contains the secret itself, so it is
+     * never logged here (only the mapped outcome and status are); [execute]
+     * logs only the status and byte count for this request too.
+     */
+    fun bleSecret(host: String, port: Int, apiKey: String): ApiResult<BleSecretFetchResult> =
+        when (val response = execute("GET", host, port, "/api/v1/ble-secret", apiKey = apiKey)) {
+            is ApiResult.Success -> {
+                val http = response.value
+                val mapped = BleSecretResponse.map(http.status, http.body)
+                when (mapped) {
+                    is BleSecretFetchResult.Success ->
+                        AppLog.i(TAG, "ble-secret fetch ok: scooter secret received")
+                    BleSecretFetchResult.NotProvisioned ->
+                        AppLog.w(TAG, "ble-secret fetch: scooter has no BLE secret (404)")
+                    BleSecretFetchResult.Unauthorized ->
+                        AppLog.w(TAG, "ble-secret fetch: API key rejected (401)")
+                    BleSecretFetchResult.InvalidResponse ->
+                        AppLog.w(
+                            TAG,
+                            "ble-secret fetch: invalid response " +
+                                "(status=${http.status}, ${http.body.length} bytes)",
+                        )
+                    is BleSecretFetchResult.HttpError ->
+                        AppLog.w(TAG, "ble-secret fetch failed status=${mapped.status}")
+                }
+                ApiResult.Success(mapped)
+            }
+            is ApiResult.HttpError -> response
+            is ApiResult.NetworkError -> response
+        }
 
     private fun httpError(response: HttpResponse): ApiResult.HttpError {
         val detail = runCatching {

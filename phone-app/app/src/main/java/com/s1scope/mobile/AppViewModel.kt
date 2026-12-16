@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.s1scope.mobile.data.ApiResult
 import com.s1scope.mobile.data.AutoConnectDecision
+import com.s1scope.mobile.data.BleSecretFetchResult
 import com.s1scope.mobile.data.BatteryHealthEstimate
 import com.s1scope.mobile.data.AutoConnectInputs
 import com.s1scope.mobile.data.AutoConnectRules
@@ -75,7 +76,7 @@ import kotlinx.coroutines.withContext
  * [RideSessionController] (polling + ride recording) into Compose state.
  *
  * Reads are strictly read-only: the only calls made are GET /health,
- * GET /state and POST /pair.
+ * GET /state, GET /ble-secret and POST /pair.
  */
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -83,6 +84,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val controller = RideSessionController.get(application)
     private val bleUnlockClient = BleUnlockClient(application)
     private var bleUnlockJob: Job? = null
+    private var bleSecretFetchJob: Job? = null
     // Shares the controller's battery-health hysteresis state, so the
     // connect-probe state and the poll-loop state present health as one
     // continuous (non-flapping) series.
@@ -305,6 +307,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var bleSecretError by mutableStateOf<String?>(null)
         private set
     var bleSecretMessage by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * "Fetch secret from scooter (LAN)" feedback, kept separate from the
+     * manual-entry [bleSecretError]/[bleSecretMessage] so a fetched-secret
+     * confirmation can show alongside the masked "saved" state in the field.
+     * Cleared whenever the manual secret changes or is saved/cleared.
+     */
+    var isFetchingBleSecret by mutableStateOf(false)
+        private set
+    var bleSecretFetchError by mutableStateOf<String?>(null)
+        private set
+    var bleSecretFetchMessage by mutableStateOf<String?>(null)
         private set
 
     /** Mirrors [BleUnlockClient.state] for the connection screen. */
@@ -976,6 +991,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .take(BleUnlockAuth.SECRET_HEX_LENGTH)
         bleSecretError = null
         bleSecretMessage = null
+        bleSecretFetchError = null
+        bleSecretFetchMessage = null
     }
 
     /**
@@ -989,6 +1006,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             bleSecretError =
                 "Enter exactly 64 hex characters (32 bytes), like the secret on the scooter."
             bleSecretMessage = null
+            bleSecretFetchError = null
+            bleSecretFetchMessage = null
             return
         }
         settingsStore.saveBleSecretHex(BleUnlockAuth.formatSecretHex(parsed))
@@ -997,6 +1016,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         bleSecretSaved = true
         bleSecretError = null
         bleSecretMessage = "BLE secret saved on this phone."
+        bleSecretFetchError = null
+        bleSecretFetchMessage = null
         AppLog.i(TAG_BLE, "BLE secret saved on this phone")
     }
 
@@ -1011,11 +1032,137 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         bleSecretInput = ""
         bleSecretSaved = false
         bleSecretError = null
+        bleSecretFetchError = null
+        bleSecretFetchMessage = null
         if (bleProximityEnabled) {
             setBleProximityAdvertising(false)
         }
         bleSecretMessage = "BLE secret cleared."
         AppLog.i(TAG_BLE, "BLE secret cleared on this phone")
+    }
+
+    /**
+     * Fetches the scooter's BLE secret over the LAN
+     * (`GET /api/v1/ble-secret`) so it never has to be retyped by hand.
+     *
+     * Mirrors [connect]: the host/port/API key come from the connection form
+     * (seeded from the saved settings at startup and updated by pair/connect,
+     * so at tap time they are the saved LAN settings), are normalised with
+     * the same rules, and are written back to the form. Unlike [connect]
+     * they are persisted to the store only after the scooter accepts the key
+     * (a valid 200), so a failed fetch with a typo cannot clobber the saved
+     * connection. The secret itself is never logged or shown: on success the
+     * parsed copy is wiped (like [saveBleSecret]), the input field is blanked
+     * (the UI shows the masked "saved" state), and only the fetch outcome is
+     * logged. Manual paste ([saveBleSecret]) remains the fallback.
+     */
+    fun fetchBleSecretFromScooter() {
+        if (isFetchingBleSecret) return
+        val host = ConnectionSettingsRules.normalizeHost(hostInput)
+        val key = ConnectionSettingsRules.normalizeApiKey(apiKeyInput)
+        if (host.isEmpty() || key.isEmpty()) {
+            bleSecretFetchError =
+                "Fill the scooter host and API key in the connection settings above " +
+                    "(or pair first), then try again."
+            bleSecretFetchMessage = null
+            return
+        }
+        val port = ConnectionSettingsRules.parsePort(portInput)
+        if (port == null) {
+            bleSecretFetchError =
+                "Enter a valid port in the connection settings above, then try again."
+            bleSecretFetchMessage = null
+            return
+        }
+        hostInput = host
+        portInput = port.toString()
+        apiKeyInput = key
+        bleSecretFetchError = null
+        bleSecretFetchMessage = null
+        // Set synchronously so the button disables before the IO call starts.
+        isFetchingBleSecret = true
+        AppLog.i(
+            TAG_BLE,
+            "BLE secret fetch attempt host=$host port=$port " +
+                "api_key=${LogMasking.maskApiKey(key)}",
+        )
+        bleSecretFetchJob = viewModelScope.launch {
+            try {
+                when (val result = withContext(Dispatchers.IO) { api.bleSecret(host, port, key) }) {
+                    is ApiResult.Success -> when (val fetched = result.value) {
+                        is BleSecretFetchResult.Success -> {
+                            // The mapper already validated the hex; validate
+                            // again before saving, exactly like saveBleSecret.
+                            val parsed = BleUnlockAuth.parseSecretHex(fetched.secretHex)
+                            if (parsed == null) {
+                                bleSecretFetchError =
+                                    "Scooter returned an invalid BLE secret — nothing was saved."
+                                AppLog.w(TAG_BLE, "BLE secret fetch: invalid secret, not saved")
+                            } else {
+                                settingsStore.saveBleSecretHex(
+                                    BleUnlockAuth.formatSecretHex(parsed),
+                                )
+                                parsed.fill(0)
+                                settingsStore.save(ConnectionSettings(host, port, key))
+                                bleSecretInput = ""
+                                bleSecretSaved = true
+                                bleSecretError = null
+                                bleSecretMessage = null
+                                bleSecretFetchError = null
+                                bleSecretFetchMessage =
+                                    "BLE secret fetched from scooter and saved."
+                                AppLog.i(TAG_BLE, "BLE secret fetched from scooter and saved")
+                            }
+                        }
+                        BleSecretFetchResult.NotProvisioned -> {
+                            bleSecretFetchError =
+                                "Scooter has no BLE secret yet — generate one in S1Scope Node " +
+                                    "(BLE unlock section), Apply, then try again."
+                            AppLog.w(TAG_BLE, "BLE secret fetch: scooter has no BLE secret (404)")
+                        }
+                        BleSecretFetchResult.Unauthorized -> {
+                            bleSecretFetchError =
+                                "Scooter rejected the API key — re-pair/update the connection " +
+                                    "settings, then try again."
+                            AppLog.w(TAG_BLE, "BLE secret fetch: API key rejected (401)")
+                        }
+                        BleSecretFetchResult.InvalidResponse -> {
+                            bleSecretFetchError =
+                                "Scooter returned an invalid BLE secret response — nothing " +
+                                    "was saved. Check the scooter service version, then try again."
+                            AppLog.w(TAG_BLE, "BLE secret fetch: invalid response, not saved")
+                        }
+                        is BleSecretFetchResult.HttpError -> {
+                            bleSecretFetchError =
+                                "Scooter returned HTTP ${fetched.status} at $host:$port while " +
+                                    "fetching the BLE secret. Nothing was saved; try again."
+                            AppLog.w(
+                                TAG_BLE,
+                                "BLE secret fetch http ${fetched.status} at $host:$port",
+                            )
+                        }
+                    }
+                    is ApiResult.HttpError -> {
+                        // Unreachable through ScooterApi.execute today (HTTP
+                        // statuses arrive as the mapped result above), but
+                        // keep the transport-level error honest if that changes.
+                        bleSecretFetchError =
+                            "Scooter returned HTTP ${result.status} at $host:$port while " +
+                                "fetching the BLE secret. Nothing was saved; try again."
+                        AppLog.w(TAG_BLE, "BLE secret fetch http ${result.status} at $host:$port")
+                    }
+                    is ApiResult.NetworkError -> {
+                        val detail = LogMasking.redact(result.message, key).removeSuffix(".")
+                        bleSecretFetchError =
+                            "Could not reach the scooter at $host:$port to fetch the BLE " +
+                                "secret. $detail Nothing was saved."
+                        AppLog.w(TAG_BLE, "BLE secret fetch network error at $host:$port: $detail")
+                    }
+                }
+            } finally {
+                isFetchingBleSecret = false
+            }
+        }
     }
 
     /**
