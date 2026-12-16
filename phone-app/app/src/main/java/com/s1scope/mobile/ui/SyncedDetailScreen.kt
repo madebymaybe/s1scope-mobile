@@ -94,14 +94,25 @@ fun SyncedDetailScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                 }
             }
 
-            for (group in groups) {
-                if (group.precedingGaps.isNotEmpty()) {
-                    item(key = "gaps-${group.index}") {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            for (gap in group.precedingGaps) GapMarker(gap)
-                        }
+            // Newest ride first. The segmenter still produces groups (and
+            // their indexes) chronologically; only the display order is
+            // reversed, so gap markers stay attached to the same group:
+            // the trailing gaps (after the newest record) lead the list,
+            // and each group's preceding gaps follow its card below it.
+            if (viewModel.syncedTrailingGaps.isNotEmpty()) {
+                item(key = "trailing-gaps") {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "After the last record",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        for (gap in viewModel.syncedTrailingGaps) GapMarker(gap)
                     }
                 }
+            }
+
+            for (group in groups.asReversed()) {
                 val expanded = group.index in expandedGroups
                 item(key = "group-${group.index}") {
                     SyncedGroupCard(
@@ -133,17 +144,11 @@ fun SyncedDetailScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         }
                     }
                 }
-            }
-
-            if (viewModel.syncedTrailingGaps.isNotEmpty()) {
-                item(key = "trailing-gaps") {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            "After the last record",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        for (gap in viewModel.syncedTrailingGaps) GapMarker(gap)
+                if (group.precedingGaps.isNotEmpty()) {
+                    item(key = "gaps-${group.index}") {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            for (gap in group.precedingGaps) GapMarker(gap)
+                        }
                     }
                 }
             }
