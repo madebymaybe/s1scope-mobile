@@ -471,11 +471,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // connected" after a successful auto-reconnect.
                 if (state.connected) isAutoConnecting = false
                 scooterState = state.scooterState
-                // Telemetry caught up with the last confirmed BLE command:
-                // drop the hint and follow polling again.
-                if (state.scooterState?.locked != null &&
-                    state.scooterState.locked == bleLastLockedHint
-                ) {
+                // Any fresh lock state supersedes the last confirmed BLE
+                // command: drop the hint and follow polling again. (Waiting
+                // for it to *match* left the button offering "Lock" after the
+                // vehicle had already auto-locked.)
+                if (state.scooterState?.locked != null) {
                     bleLastLockedHint = null
                 }
                 lastPollAt = state.lastPollAt
@@ -1213,7 +1213,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
-        val locking = scooterState?.locked == false
+        // Same source as the button label: the last confirmed BLE state when
+        // telemetry has not caught up, otherwise telemetry. Using
+        // scooterState alone here sent unlock again after an unlock when
+        // polling was stale.
+        val locking = bleActionIsLock
         bleUnlockJob = viewModelScope.launch {
             val outcome = bleUnlockClient.unlock(secret, locking)
             secret.fill(0)
