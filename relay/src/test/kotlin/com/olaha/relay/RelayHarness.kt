@@ -6,6 +6,7 @@ import com.olaha.relay.metrics.RelayMetrics
 import com.olaha.relay.storage.SqliteRelayStore
 import com.olaha.sync.v1.BatchKind
 import com.olaha.sync.v1.EncryptedBatch
+import com.olaha.sync.v1.LiveTelemetryFrame
 import com.olaha.sync.v1.PhoneDelivery
 import com.olaha.sync.v1.PhoneFrame
 import com.olaha.sync.v1.PhoneHello
@@ -260,6 +261,26 @@ suspend fun StreamHandle<ScooterFrame, ScooterCommand>.revokePhone(phoneId: Byte
 suspend fun StreamHandle<ScooterFrame, ScooterCommand>.upload(batch: EncryptedBatch): RelayStored {
     send(ScooterFrame.newBuilder().setBatch(batch).build())
     return await { it.hasRelayStored() && it.relayStored.batchId == batch.batchId }.relayStored
+}
+
+fun liveTelemetry(
+    scooterId: ByteString,
+    phoneId: ByteString = ByteString.EMPTY,
+    sentAtUnixMs: Long = 1_700_000_000_000L,
+    latestSequence: Long = 42,
+    payload: ByteArray = byteArrayOf(1, 2, 3),
+    payloadVersion: Int = 1,
+): LiveTelemetryFrame = LiveTelemetryFrame.newBuilder()
+    .setScooterId(scooterId)
+    .setPhoneId(phoneId)
+    .setSentAtUnixMs(sentAtUnixMs)
+    .setLatestSequence(latestSequence)
+    .setPayload(ByteString.copyFrom(payload))
+    .setPayloadVersion(payloadVersion)
+    .build()
+
+suspend fun StreamHandle<ScooterFrame, ScooterCommand>.sendLiveTelemetry(frame: LiveTelemetryFrame) {
+    send(ScooterFrame.newBuilder().setLiveTelemetry(frame).build())
 }
 
 suspend fun StreamHandle<PhoneFrame, PhoneDelivery>.ack(

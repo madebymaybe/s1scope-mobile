@@ -532,6 +532,16 @@ class SqliteRelayStore(
         }
     }
 
+    /**
+     * Routing-registration check for one (scooter, phone) pair. Used by live
+     * telemetry forwarding: a connected phone that is not registered (or is
+     * revoked) for the authenticated scooter must not receive frames.
+     */
+    fun isPhoneRegistered(scooterId: ByteString, phoneId: ByteString): Boolean = lock.withLock {
+        checkOpen()
+        isPhoneRegisteredLocked(scooterId, phoneId)
+    }
+
     fun registeredScooters(phoneId: ByteString): List<ByteString> = lock.withLock {
         checkOpen()
         connection.prepareStatement("SELECT scooter_id FROM phones WHERE phone_id = ? AND revoked = 0 ORDER BY scooter_id").use { ps ->

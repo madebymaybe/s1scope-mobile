@@ -63,9 +63,16 @@ stream for the same device supersedes the old one (`superseded`).
     only; the relay is not authoritative for acks or deletion)
   - `batch` → `RelayStored` only after the metadata and ciphertext are durably
     committed
+  - `live_telemetry` → forwarded ephemerally to currently connected phones
+    registered for the authenticated scooter (empty `phone_id` = broadcast,
+    non-empty = only that phone), with the payload opaque and byte-identical.
+    It is never stored, deduplicated, quota-accounted, or acknowledged, never
+    advances any cursor, and is dropped (and counted) when no addressed phone
+    is connected or a phone's outgoing buffer is full/closed.
 - **Phone stream**
   - `hello` → challenge → `authentication`
-  - receives queued `batch` frames addressed to it and advisory `gap` frames
+  - receives queued `batch` frames addressed to it, advisory `gap` frames, and
+    ephemeral `live_telemetry` frames (latest-wins display hints only)
   - `stored_ack` → forwarded to the owning scooter as `PhoneStored` with
     `through_sequence` and `ack_authenticator` byte-identical
 
@@ -180,6 +187,11 @@ loopback. Configure TLS before exposing it to a LAN.
   idempotency, batch-ID conflict, per-phone isolation, TTL advisory gap, quota
   rejection without eviction, restart persistence + dedupe, byte-identical ack
   forwarding, ack-beyond-delivery rejection, and unregistered-phone rejection.
+- `LiveTelemetryIntegrationTest` covers ephemeral live forwarding: addressed
+  and broadcast byte-identical delivery to registered connected phones only,
+  wrong-scooter/unregistered/pre-auth drops, no store rows/files/quota or
+  payload logging, disconnected-phone drops without replay, and a full
+  phone buffer dropping without blocking the scooter stream.
 - `SqliteRelayStoreTest` covers the storage layer directly: byte-exact
   ciphertext, dedupe/conflict, quota, ordering, monotonic/bounded acks and
   release, expiry gaps, re-upload after expiry, crash recovery (orphans and
@@ -190,8 +202,10 @@ loopback. Configure TLS before exposing it to a LAN.
 Aggregate counters are logged periodically (`relay metrics: ...`): active
 batches/bytes, registered phones, pending gaps, stored, duplicates, conflicts,
 quota rejections, delivered batches/gaps, acks accepted/stale/rejected/forwarded/
-not-forwarded, expired batches/bytes, stream errors. There is no metrics HTTP
-endpoint yet, and no per-payload data.
+not-forwarded, expired batches/bytes, stream errors, and live telemetry
+received/forwarded/dropped-no-phone/dropped-backpressure/invalid (forwarded and
+backpressure counted per phone delivery). There is no metrics HTTP endpoint
+yet, and no per-payload data.
 
 ## Known limitations and open questions
 

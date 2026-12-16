@@ -9,9 +9,15 @@ import kotlinx.coroutines.channels.Channel
 /**
  * Outbound side of one bidirectional stream. Frames are buffered; termination
  * is recorded so the flow can end with the right gRPC status.
+ *
+ * [capacity] defaults to [Channel.UNLIMITED], preserving the durable
+ * batch/ack buffering behavior. A bounded instance makes [send] return
+ * `false` (rather than suspending the producing coroutine) when the buffer
+ * is full or the channel is closed; live-telemetry forwarding treats that
+ * as a drop for that phone instead of blocking the scooter stream.
  */
-class Outgoing<T> {
-    private val channel = Channel<T>(Channel.UNLIMITED)
+class Outgoing<T>(capacity: Int = Channel.UNLIMITED) {
+    private val channel = Channel<T>(capacity)
 
     @Volatile
     private var terminal: StatusException? = null

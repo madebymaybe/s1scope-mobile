@@ -8,6 +8,7 @@ import com.olaha.relay.storage.SqliteRelayStore
 import com.olaha.relay.storage.StoreBatchResult
 import com.olaha.relay.util.randomBytes
 import com.olaha.relay.util.toHex
+import com.olaha.sync.v1.PhoneDelivery
 import com.olaha.sync.v1.PhoneRegistrationResult
 import com.olaha.sync.v1.RelayChallenge
 import com.olaha.sync.v1.RelayStored
@@ -31,9 +32,10 @@ import org.slf4j.LoggerFactory
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * `ScooterRelay.Connect`: opaque batch ingest, phone routing registration, and
- * forwarding of phone acks. The relay never parses ciphertext and never treats
- * an ack as authoritative (ADR-0004).
+ * `ScooterRelay.Connect`: opaque batch ingest, phone routing registration,
+ * ephemeral live-telemetry forwarding, and forwarding of phone acks. The
+ * relay never parses ciphertext and never treats an ack as authoritative
+ * (ADR-0004).
  */
 class ScooterRelayService(
     private val store: SqliteRelayStore,
@@ -152,6 +154,11 @@ class ScooterRelayService(
                             handleBatch(frame, hello!!, outgoing)
                         }
 
+                        ScooterFrame.FrameCase.LIVE_TELEMETRY -> {
+                            if (!authenticated.get()) throw authRequired()
+                            handleLiveTelemetry(frame, hello!!)
+                        }
+
                         // Unknown/future oneof variants are ignored, never interpreted.
                         ScooterFrame.FrameCase.FRAME_NOT_SET -> Unit
                         else -> Unit
@@ -246,6 +253,100 @@ class ScooterRelayService(
             is StoreBatchResult.PhoneNotRegistered -> throw phoneNotRegistered(
                 "phone ${result.phoneId.toHex().take(8)} is not registered for this scooter",
             )
+        }
+    }
+
+    /**
+     * Ephemeral live telemetry (CONTRACT_SPEC §3.6): forward-and-drop only.
+     *
+     * The payload is opaque: it is never parsed, logged, stored, deduplicated,
+     * or quota-accounted, and a frame never touches any ack view, cursor,
+     * delivery ledger, or watermark (`latest_sequence` is informational and
+     * is forwarded unchanged). There is no acknowledgement to the scooter.
+     * Delivery is best-effort to *currently connected* phones registered for
+     * the authenticated scooter: an empty `phone_id` broadcasts to all of
+     * them, a non-empty one addresses only that phone. If no addressed phone
+     * is connected (or a phone's outgoing buffer is full/closed), the frame
+     * is dropped for that phone and counted; the scooter stream never blocks.
+     *
+     * A frame whose `scooter_id` does not match the authenticated stream, or
+     * that addresses a phone not registered for this scooter, is dropped and
+     * counted invalid (counts/logs only, never payload data) without
+     * terminating the stream: live telemetry is an advisory display hint, so
+     * a mis-routed hint must not tear down durable batch sync. Frames before
+     * authentication are rejected with `auth_required` by the caller, as for
+     * every other operational frame.
+     */
+    private suspend fun handleLiveTelemetry(frame: ScooterFrame, hello: ScooterHello) {
+        metrics.liveReceived.incrementAndGet()
+        val live = frame.liveTelemetry
+        if (!live.scooterId.equals(hello.scooterId)) {
+            metrics.liveInvalid.incrementAndGet()
+            log.debug("dropping live telemetry with mismatched scooter_id (invalid)")
+            return
+        }
+        // Reuse the parsed frame message itself so every field (and any
+        // unknown fields) is forwarded byte-identically to each phone.
+        val delivery = PhoneDelivery.newBuilder().setLiveTelemetry(live).build()
+
+        if (!live.phoneId.isEmpty()) {
+            val registered = withContext(Dispatchers.IO) {
+                store.isPhoneRegistered(hello.scooterId, live.phoneId)
+            }
+            if (!registered) {
+                metrics.liveInvalid.incrementAndGet()
+                log.debug("dropping live telemetry addressed to an unregistered phone (invalid)")
+                return
+            }
+            val session = phoneSessions.get(live.phoneId.toHex())
+            if (session == null) {
+                metrics.liveDroppedNoPhone.incrementAndGet()
+                log.debug(
+                    "dropping live telemetry for scooter {}: addressed phone not connected",
+                    hello.scooterId.toHex().take(8),
+                )
+                return
+            }
+            // Non-blocking trySend: a full/closed buffer drops this frame for
+            // this phone (latest-wins) instead of blocking the scooter stream.
+            if (session.outgoing.send(delivery)) {
+                metrics.liveForwarded.incrementAndGet()
+            } else {
+                metrics.liveDroppedBackpressure.incrementAndGet()
+                log.debug(
+                    "dropping live telemetry for scooter {}: phone {} outgoing buffer full/closed",
+                    hello.scooterId.toHex().take(8), live.phoneId.toHex().take(8),
+                )
+            }
+            return
+        }
+
+        // Broadcast: currently connected phones registered for this scooter.
+        val registeredPhoneIds = withContext(Dispatchers.IO) {
+            store.listPhones(hello.scooterId)
+                .filter { !it.revoked }
+                .map { it.phoneId.toHex() }
+                .toSet()
+        }
+        val targets = phoneSessions.all().filter { it.phoneId.toHex() in registeredPhoneIds }
+        if (targets.isEmpty()) {
+            metrics.liveDroppedNoPhone.incrementAndGet()
+            log.debug(
+                "dropping broadcast live telemetry for scooter {}: no registered phone connected",
+                hello.scooterId.toHex().take(8),
+            )
+            return
+        }
+        for (session in targets) {
+            if (session.outgoing.send(delivery)) {
+                metrics.liveForwarded.incrementAndGet()
+            } else {
+                metrics.liveDroppedBackpressure.incrementAndGet()
+                log.debug(
+                    "dropping broadcast live telemetry for scooter {} phone {}: outgoing buffer full/closed",
+                    hello.scooterId.toHex().take(8), session.phoneId.toHex().take(8),
+                )
+            }
         }
     }
 
