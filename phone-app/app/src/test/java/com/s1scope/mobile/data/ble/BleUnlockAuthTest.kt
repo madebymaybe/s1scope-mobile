@@ -32,6 +32,16 @@ class BleUnlockAuthTest {
     }
 
     @Test
+    fun `lock proof matches the scooter known-answer vector and differs from unlock`() {
+        val lockProof = BleUnlockAuth.lockProof(secret, nonce)
+        assertEquals(
+            "b43726c1b573f89effbb69ec29963246ee50d3c9e1b52b6ab85bc15177e37082",
+            hex(lockProof),
+        )
+        assertNotEquals(hex(BleUnlockAuth.unlockProof(secret, nonce)), hex(lockProof))
+    }
+
+    @Test
     fun `proximity token for counter 42 matches the scooter known-answer vector`() {
         assertEquals(
             "aa001407e9a36eb8ad5cb965",

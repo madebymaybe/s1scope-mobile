@@ -290,7 +290,7 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
 
     fun runGranted(forProximity: Boolean) {
         if (forProximity) viewModel.setBleProximityAdvertising(true)
-        else viewModel.unlockViaBle()
+        else viewModel.lockOrUnlockViaBle()
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -460,7 +460,11 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
                         BleUnlockProgress.Scanning -> "Searching over BLE…"
                         BleUnlockProgress.Connecting -> "Connecting…"
                         BleUnlockProgress.Authenticating -> "Authenticating…"
-                        else -> "Unlock via BLE"
+                        else -> if (viewModel.scooterState?.locked == false) {
+                            "Lock via BLE"
+                        } else {
+                            "Unlock via BLE"
+                        }
                     },
                 )
             }

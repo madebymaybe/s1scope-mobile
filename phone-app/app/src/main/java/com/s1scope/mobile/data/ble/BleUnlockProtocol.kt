@@ -36,8 +36,11 @@ object BleUnlockProtocol {
      */
     val PROXIMITY_SERVICE_UUID: UUID = UUID.fromString("0000fea1-0000-1000-8000-00805f9b34fb")
 
-    /** Command byte: unlock request. Anything else in byte 0 is malformed. */
+    /** Command byte: unlock request. */
     const val COMMAND_UNLOCK: Byte = 0x01
+
+    /** Command byte: lock request (proof in the `lock-v1` domain). */
+    const val COMMAND_LOCK: Byte = 0x02
 
     /** Total command payload size: command byte + 32-byte proof. */
     const val COMMAND_PAYLOAD_SIZE: Int = 1 + BleUnlockAuth.PROOF_BYTES
@@ -57,12 +60,15 @@ object BleUnlockProtocol {
     /** Command dispatched, but the vehicle did not report unlocked afterwards. */
     const val RESULT_DISPATCHED_UNCONFIRMED = 8
 
-    /** The 33-byte command payload: `0x01 || proof`. */
-    fun buildCommandPayload(proof: ByteArray): ByteArray {
+    /** The 33-byte command payload: `command || proof`. */
+    fun buildCommandPayload(command: Byte, proof: ByteArray): ByteArray {
+        require(command == COMMAND_UNLOCK || command == COMMAND_LOCK) {
+            "command must be COMMAND_UNLOCK or COMMAND_LOCK"
+        }
         require(proof.size == BleUnlockAuth.PROOF_BYTES) {
             "proof must be ${BleUnlockAuth.PROOF_BYTES} bytes"
         }
-        return byteArrayOf(COMMAND_UNLOCK) + proof
+        return byteArrayOf(command) + proof
     }
 
     /**
@@ -86,20 +92,29 @@ object BleUnlockProtocol {
      * Code 5 is kept as-is for log-only builds; actuating builds use codes
      * 1, 7 and 8 above.
      */
-    fun messageForResultCode(code: Int): String = when (code) {
+    fun messageForResultCode(code: Int, locking: Boolean = false): String = when (code) {
         RESULT_IDLE ->
-            "No unlock result yet (the scooter reported idle)."
+            "No result yet (the scooter reported idle)."
 
         RESULT_ACCEPTED ->
-            "Accepted and confirmed — the scooter accepted the unlock request and confirmed it."
+            if (locking) {
+                "Accepted and confirmed — the scooter locked."
+            } else {
+                "Accepted and confirmed — the scooter accepted the unlock request and confirmed it."
+            }
 
         RESULT_AUTH_FAILED ->
             "Authentication failed — check that the BLE secret matches the scooter's secret."
 
         RESULT_DENIED_BY_VEHICLE_STATE ->
-            "Denied by vehicle state — the scooter refused the request. Check that connection " +
-                "unlock is enabled on the scooter and that the vehicle is parked, locked and " +
-                "stationary with fresh telemetry."
+            if (locking) {
+                "Denied by vehicle state — locking needs the scooter parked, stationary and " +
+                    "unlocked with fresh telemetry."
+            } else {
+                "Denied by vehicle state — the scooter refused the request. Check that connection " +
+                    "unlock is enabled on the scooter and that the vehicle is parked, locked and " +
+                    "stationary with fresh telemetry."
+            }
 
         RESULT_RATE_LIMITED_OR_LOCKED_OUT ->
             "Rate-limited or locked out — wait before trying again. Repeated authentication " +
@@ -113,12 +128,22 @@ object BleUnlockProtocol {
             "Malformed request — the scooter could not parse the unlock request (protocol error)."
 
         RESULT_VEHICLE_COMMAND_SEND_FAILED ->
-            "Scooter received your request but sending the vehicle command failed. " +
-                "Nothing was unlocked; check S1Scope Node's BLE status for the error."
+            if (locking) {
+                "Scooter received your request but sending the vehicle command failed. " +
+                    "Nothing was locked; check S1Scope Node's BLE status for the error."
+            } else {
+                "Scooter received your request but sending the vehicle command failed. " +
+                    "Nothing was unlocked; check S1Scope Node's BLE status for the error."
+            }
 
         RESULT_DISPATCHED_UNCONFIRMED ->
-            "Scooter sent the unlock command but the vehicle did not report unlocked " +
-                "afterwards. Check the scooter before assuming it is locked/unlocked."
+            if (locking) {
+                "Scooter sent the lock command but the vehicle did not report locked " +
+                    "afterwards. Check the scooter before assuming it is locked."
+            } else {
+                "Scooter sent the unlock command but the vehicle did not report unlocked " +
+                    "afterwards. Check the scooter before assuming it is locked/unlocked."
+            }
 
         else ->
             "Unexpected result from the scooter (code $code)."

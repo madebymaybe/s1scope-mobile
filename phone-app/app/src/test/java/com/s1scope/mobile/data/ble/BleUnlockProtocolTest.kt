@@ -47,19 +47,37 @@ class BleUnlockProtocolTest {
     @Test
     fun `command payload is the unlock byte followed by the 32-byte proof`() {
         val proof = ByteArray(32) { it.toByte() }
-        val payload = BleUnlockProtocol.buildCommandPayload(proof)
+        val payload = BleUnlockProtocol.buildCommandPayload(
+            BleUnlockProtocol.COMMAND_UNLOCK,
+            proof,
+        )
         assertEquals(33, payload.size)
         assertEquals(0x01.toByte(), payload[0])
         assertArrayEquals(proof, payload.copyOfRange(1, 33))
         assertThrows(IllegalArgumentException::class.java) {
-            BleUnlockProtocol.buildCommandPayload(ByteArray(31))
+            BleUnlockProtocol.buildCommandPayload(BleUnlockProtocol.COMMAND_UNLOCK, ByteArray(31))
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            BleUnlockProtocol.buildCommandPayload(0x7F, proof)
+        }
+    }
+
+    @Test
+    fun `lock command payload is the lock byte followed by the proof`() {
+        val proof = ByteArray(32) { it.toByte() }
+        val payload = BleUnlockProtocol.buildCommandPayload(
+            BleUnlockProtocol.COMMAND_LOCK,
+            proof,
+        )
+        assertEquals(33, payload.size)
+        assertEquals(0x02.toByte(), payload[0])
+        assertArrayEquals(proof, payload.copyOfRange(1, 33))
     }
 
     @Test
     fun `result codes map to the documented messages`() {
         assertEquals(
-            "No unlock result yet (the scooter reported idle).",
+            "No result yet (the scooter reported idle).",
             BleUnlockProtocol.messageForResultCode(0),
         )
         assertEquals(

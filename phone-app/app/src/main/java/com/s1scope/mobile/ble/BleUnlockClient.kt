@@ -95,11 +95,12 @@ class BleUnlockClient(context: Context) {
     private var running = false
 
     /**
-     * Runs one unlock attempt and returns its final progress (also emitted
-     * on [state]). Returns a [BleUnlockProgress.Failed] immediately, without
-     * touching an in-flight attempt, if one is already running.
+     * Runs one unlock (or, with [locking], lock) attempt and returns its
+     * final progress (also emitted on [state]). Returns a
+     * [BleUnlockProgress.Failed] immediately, without touching an in-flight
+     * attempt, if one is already running.
      */
-    suspend fun unlock(secretInput: ByteArray): BleUnlockProgress {
+    suspend fun unlock(secretInput: ByteArray, locking: Boolean = false): BleUnlockProgress {
         synchronized(this) {
             if (running) {
                 return BleUnlockProgress.Failed("A BLE unlock attempt is already in progress.")
@@ -108,6 +109,7 @@ class BleUnlockClient(context: Context) {
         }
         // Work on a copy so the caller's array is untouched; wiped in finally.
         val secret = secretInput.copyOf()
+        val action = if (locking) "lock" else "unlock"
         var scanner: BluetoothLeScanner? = null
         var scanCallback: ScanCallback? = null
         var gatt: BluetoothGatt? = null
@@ -276,8 +278,15 @@ class BleUnlockClient(context: Context) {
                 )
             }
 
-            val proof = BleUnlockAuth.unlockProof(secret, nonce)
-            val payload = BleUnlockProtocol.buildCommandPayload(proof)
+            val proof = if (locking) {
+                BleUnlockAuth.lockProof(secret, nonce)
+            } else {
+                BleUnlockAuth.unlockProof(secret, nonce)
+            }
+            val payload = BleUnlockProtocol.buildCommandPayload(
+                if (locking) BleUnlockProtocol.COMMAND_LOCK else BleUnlockProtocol.COMMAND_UNLOCK,
+                proof,
+            )
             try {
                 val writeStatus = withTimeoutOrNull(WRITE_TIMEOUT_MS) {
                     session.awaitWrite(gatt, commandChar, payload)
@@ -285,7 +294,7 @@ class BleUnlockClient(context: Context) {
                     if (session.disconnected) {
                         "The Bluetooth connection to the scooter was lost."
                     } else {
-                        "Timed out sending the unlock request to the scooter."
+                        "Timed out sending the $action request to the scooter."
                     },
                 )
                 if (writeStatus != BluetoothGatt.GATT_SUCCESS) {
@@ -314,8 +323,8 @@ class BleUnlockClient(context: Context) {
                 )
             }
             val code = statusBytes[0].toInt() and 0xff
-            val message = BleUnlockProtocol.messageForResultCode(code)
-            AppLog.i(TAG, "BLE unlock: scooter result code $code")
+            val message = BleUnlockProtocol.messageForResultCode(code, locking)
+            AppLog.i(TAG, "BLE $action: scooter result code $code")
             return if (BleUnlockProtocol.isDoneResultCode(code)) {
                 // Only codes 1 (accepted/confirmed) and 5 (log-only:
                 // authenticated and logged, but NOT unlocked — the message

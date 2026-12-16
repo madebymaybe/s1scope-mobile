@@ -30,6 +30,7 @@ object BleUnlockAuth {
 
     /** Domain-separation prefixes, as ASCII, per the protocol document. */
     val CONNECTION_DOMAIN: ByteArray = "unlock-v1".toByteArray(Charsets.US_ASCII)
+    val LOCK_DOMAIN: ByteArray = "lock-v1".toByteArray(Charsets.US_ASCII)
     val PROXIMITY_DOMAIN: ByteArray = "prox-v1".toByteArray(Charsets.US_ASCII)
 
     /**
@@ -56,6 +57,17 @@ object BleUnlockAuth {
         require(secret.size == SECRET_BYTES) { "secret must be $SECRET_BYTES bytes" }
         require(nonce.size == NONCE_BYTES) { "nonce must be $NONCE_BYTES bytes" }
         return hmacSha256(secret, CONNECTION_DOMAIN + nonce)
+    }
+
+    /**
+     * `HMAC-SHA256(secret, "lock-v1" || nonce)` — 32-byte lock proof.
+     * Domain-separated from [unlockProof], so one can never authorize the
+     * other.
+     */
+    fun lockProof(secret: ByteArray, nonce: ByteArray): ByteArray {
+        require(secret.size == SECRET_BYTES) { "secret must be $SECRET_BYTES bytes" }
+        require(nonce.size == NONCE_BYTES) { "nonce must be $NONCE_BYTES bytes" }
+        return hmacSha256(secret, LOCK_DOMAIN + nonce)
     }
 
     /** `counter` as 8-byte big-endian (unsigned contents; negative rejected). */

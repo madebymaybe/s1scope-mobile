@@ -1169,13 +1169,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Runs one BLE connection-unlock attempt with the saved secret. The
-     * client suspends on GATT callbacks (no thread is blocked), so launching
-     * on the ViewModel scope is correct; progress is mirrored from
-     * [BleUnlockClient.state]. Permission checks/requests happen in the UI
-     * at the moment of the tap, before this is called.
+     * Runs one BLE connection command with the saved secret: unlock when the
+     * scooter is locked (or its lock state is unknown), lock when the latest
+     * telemetry says it is unlocked. The client suspends on GATT callbacks
+     * (no thread is blocked), so launching on the ViewModel scope is
+     * correct; progress is mirrored from [BleUnlockClient.state]. Permission
+     * checks/requests happen in the UI at the moment of the tap, before this
+     * is called.
      */
-    fun unlockViaBle() {
+    fun lockOrUnlockViaBle() {
         val progress = bleUnlockProgress
         if (
             progress is BleUnlockProgress.Scanning ||
@@ -1191,15 +1193,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
+        val locking = scooterState?.locked == false
         bleUnlockJob = viewModelScope.launch {
-            val outcome = bleUnlockClient.unlock(secret)
+            val outcome = bleUnlockClient.unlock(secret, locking)
             secret.fill(0)
             val message = when (outcome) {
                 is BleUnlockProgress.Done -> outcome.message
                 is BleUnlockProgress.Failed -> outcome.message
                 else -> "cancelled"
             }
-            AppLog.i(TAG_BLE, "BLE unlock finished: $message")
+            AppLog.i(TAG_BLE, "BLE ${if (locking) "lock" else "unlock"} finished: $message")
         }
     }
 
