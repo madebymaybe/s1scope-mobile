@@ -7,10 +7,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothManager
+import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
-import android.bluetooth.le.AdvertisingSet
-import android.bluetooth.le.AdvertisingSetCallback
-import android.bluetooth.le.AdvertisingSetParameters
+import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.content.Intent
@@ -97,7 +96,7 @@ class BleProximityService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var advertiseJob: Job? = null
     private var advertiser: BluetoothLeAdvertiser? = null
-    private var advertiseCallback: AdvertisingSetCallback? = null
+    private var advertiseCallback: AdvertiseCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -254,21 +253,20 @@ class BleProximityService : Service() {
         advertiser = leAdvertiser
 
         val serviceData = BleUnlockAuth.proximityServiceData(secret, counter)
-        // Low-power interval + medium TX (the AdvertisingSetParameters
-        // equivalents of AdvertiseSettings' ADVERTISE_MODE_LOW_POWER /
-        // ADVERTISE_TX_POWER_MEDIUM). Extended advertising (legacy mode off)
-        // is required, not optional: a 128-bit service UUID (16 B) plus the
-        // 20-byte service data cannot fit a 31-byte legacy PDU, and
-        // AdvertiseSettings (the legacy startAdvertising API) has no
-        // extended mode — this is the API that can carry the payload.
-        val parameters = AdvertisingSetParameters.Builder()
-            .setLegacyMode(false)
+        // Legacy advertising byte budget (31-byte legacy PDU):
+        // flags ≤3 + service-UUID (16-bit) list 4 +
+        // service-data (1 len + 1 type + 2 UUID + 20 data = 24) = ≤31.
+        // The 16-bit proximity UUID (0xFEA1) and the unchanged 20-byte
+        // service data (counter BE64 || 12-byte token) fit legacy
+        // advertising, which every phone supports.
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(false)
-            .setScannable(true)
-            .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
-            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
             .build()
         val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .setIncludeTxPowerLevel(false)
             .addServiceUuid(ParcelUuid(BleUnlockProtocol.PROXIMITY_SERVICE_UUID))
             .addServiceData(
                 ParcelUuid(BleUnlockProtocol.PROXIMITY_SERVICE_UUID),
@@ -277,38 +275,18 @@ class BleProximityService : Service() {
             .build()
 
         val latch = StartLatch()
-        val callback = object : AdvertisingSetCallback() {
-            // The framework passes a null advertisingSet when the start
-            // fails, so both parameters must be nullable: a non-null
-            // declaration crashes the process on the failure path.
-            override fun onAdvertisingSetStarted(
-                advertisingSet: AdvertisingSet?,
-                txPower: Int,
-                status: Int,
-            ) {
-                if (status == ADVERTISE_SUCCESS && advertisingSet != null) {
-                    latch.onSuccess()
-                } else {
-                    latch.onFailure(status)
-                }
+        val callback = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+                latch.onSuccess()
             }
 
-            override fun onAdvertisingEnabled(
-                advertisingSet: AdvertisingSet?,
-                enable: Boolean,
-                status: Int,
-            ) {
-                // Some stacks report the start here instead of (or as well
-                // as) onAdvertisingSetStarted; the latch makes it idempotent.
-                // enable=false is the stop path and is ignored.
-                if (enable && status == ADVERTISE_SUCCESS && advertisingSet != null) {
-                    latch.onSuccess()
-                }
+            override fun onStartFailure(errorCode: Int) {
+                latch.onFailure(errorCode)
             }
         }
         advertiseCallback = callback
         try {
-            leAdvertiser.startAdvertisingSet(parameters, data, null, null, null, callback)
+            leAdvertiser.startAdvertising(settings, data, callback)
         } catch (error: SecurityException) {
             BleProximityStatus.update(
                 BleProximityAdvertisingState.Failed(PERMISSION_MESSAGE),
@@ -316,7 +294,7 @@ class BleProximityService : Service() {
             advertiseCallback = null
             return false
         } catch (error: Exception) {
-            AppLog.w(TAG, "BLE proximity: startAdvertisingSet threw: ${error.message}")
+            AppLog.w(TAG, "BLE proximity: startAdvertising threw: ${error.message}")
             BleProximityStatus.update(
                 BleProximityAdvertisingState.Failed(
                     "Bluetooth advertising could not start on this phone.",
@@ -330,9 +308,7 @@ class BleProximityService : Service() {
         if (success == true) return true
 
         val message = if (latch.errorCode != null) {
-            "Bluetooth advertising could not start (error ${latch.errorCode}). " +
-                "This phone may not support extended BLE advertising, which the " +
-                "20-byte proximity payload requires."
+            "This phone could not start BLE advertising (error ${latch.errorCode})."
         } else {
             "Bluetooth advertising did not start in time."
         }
@@ -346,10 +322,10 @@ class BleProximityService : Service() {
         val callback = advertiseCallback ?: return
         advertiseCallback = null
         try {
-            advertiser?.stopAdvertisingSet(callback)
+            advertiser?.stopAdvertising(callback)
         } catch (error: Exception) {
             // Stopping is best-effort cleanup; never crash the service.
-            AppLog.w(TAG, "BLE proximity: stopAdvertisingSet failed: ${error.message}")
+            AppLog.w(TAG, "BLE proximity: stopAdvertising failed: ${error.message}")
         }
     }
 

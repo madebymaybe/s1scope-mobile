@@ -25,8 +25,12 @@ object BleUnlockProtocol {
     /** READ/NOTIFY: 1-byte result code (see [BleUnlockProtocol] result codes). */
     val STATUS_UUID: UUID = UUID.fromString("67a1c98f-bedd-40c8-b2ee-b9b0785b3573")
 
-    /** Service the *phone* advertises (with 20-byte service data) for proximity. */
-    val PROXIMITY_SERVICE_UUID: UUID = UUID.fromString("f168e84f-e3ad-430e-ad43-825296b11362")
+    /**
+     * Service the *phone* advertises (with 20-byte service data) for proximity.
+     * 16-bit UUID 0xFEA1 in canonical Bluetooth-base form, so the UUID list
+     * and the service data fit a 31-byte legacy advertising PDU.
+     */
+    val PROXIMITY_SERVICE_UUID: UUID = UUID.fromString("0000fea1-0000-1000-8000-00805f9b34fb")
 
     /** Command byte: unlock request. Anything else in byte 0 is malformed. */
     const val COMMAND_UNLOCK: Byte = 0x01

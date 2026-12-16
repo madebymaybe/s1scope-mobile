@@ -29,9 +29,19 @@ class BleUnlockProtocolTest {
             BleUnlockProtocol.STATUS_UUID.toString(),
         )
         assertEquals(
-            "f168e84f-e3ad-430e-ad43-825296b11362",
+            "0000fea1-0000-1000-8000-00805f9b34fb",
             BleUnlockProtocol.PROXIMITY_SERVICE_UUID.toString(),
         )
+    }
+
+    @Test
+    fun `proximity service UUID is the 16-bit FEA1 canonical UUID and service data is 20 bytes`() {
+        assertEquals(
+            "0000fea1-0000-1000-8000-00805f9b34fb",
+            BleUnlockProtocol.PROXIMITY_SERVICE_UUID.toString(),
+        )
+        val secret = ByteArray(32) { it.toByte() }
+        assertEquals(20, BleUnlockAuth.proximityServiceData(secret, 42L).size)
     }
 
     @Test
