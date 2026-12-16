@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.data.EfficiencyHint
+import com.s1scope.mobile.data.RideTrail
 import com.s1scope.mobile.data.sync.SyncedRideGroup
 import com.s1scope.mobile.data.sync.SyncedSegmentationConfig
 import java.time.LocalDate
@@ -293,6 +294,22 @@ private fun SyncedGroupCard(
                         "(scooter clock not set); they are kept but do not count towards " +
                         "the duration.",
                 )
+            }
+
+            // The travelled path over this group's trimmed records. The
+            // segmenter-collected trail is authoritative (the preview is
+            // capped, so deriving from it could truncate the ride); the
+            // preview extraction is only a fallback for a group built
+            // without one. No trail (records stored before coordinates
+            // were decoded, or no fix) shows no map and leaves the summary
+            // exactly as it was.
+            val trailPoints = if (group.trailPoints.isNotEmpty()) {
+                group.trailPoints
+            } else {
+                RideTrail.extract(group.previewSamples, { it.latitudeDeg }, { it.longitudeDeg })
+            }
+            if (trailPoints.isNotEmpty()) {
+                RideTrailSection(trailPoints, Modifier.fillMaxWidth())
             }
 
             SamplesToggle(

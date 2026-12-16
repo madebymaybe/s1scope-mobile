@@ -1,5 +1,7 @@
 package com.s1scope.mobile.data.sync
 
+import com.s1scope.mobile.data.RideTrail
+
 /**
  * JVM stand-in for the Android ledger with the same contract: records are keyed
  * by (scooter_id, sequence), duplicates are ignored, and the watermark only
@@ -90,6 +92,9 @@ class InMemorySyncStore(
             .sortedBy { it.sequence }
             .take(limit)
             .map {
+                // Mirrors the Android ledger: coordinates re-validated as a pair on read.
+                val (latitudeDeg, longitudeDeg) =
+                    RideTrail.sanitizedPair(it.latitudeDeg, it.longitudeDeg)
                 SyncedSample(
                     sequence = it.sequence,
                     recordedAt = it.wallClockMillis,
@@ -97,6 +102,8 @@ class InMemorySyncStore(
                     batteryPercent = it.batteryPercent,
                     packVoltage = it.packVoltage,
                     odometerKm = it.odometerKm,
+                    latitudeDeg = latitudeDeg,
+                    longitudeDeg = longitudeDeg,
                 )
             }
 

@@ -2,6 +2,7 @@ package com.s1scope.mobile.data.sync
 
 import com.s1scope.mobile.data.EfficiencyHint
 import com.s1scope.mobile.data.RideSummaryStats
+import com.s1scope.mobile.data.TrailPoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -27,6 +28,8 @@ class SyncedRideHistoryTest {
         battery: Double? = null,
         voltage: Double? = null,
         odometer: Double? = null,
+        latitude: Double? = null,
+        longitude: Double? = null,
     ) = SyncedSample(
         sequence = sequence,
         recordedAt = at,
@@ -34,6 +37,8 @@ class SyncedRideHistoryTest {
         batteryPercent = battery,
         packVoltage = voltage,
         odometerKm = odometer,
+        latitudeDeg = latitude,
+        longitudeDeg = longitude,
     )
 
     private fun gap(first: Long, last: Long, reason: String = "relay_ttl_expired") =
@@ -79,6 +84,98 @@ class SyncedRideHistoryTest {
         assertNull(ride.charging)
         assertNull(ride.vehicleState)
         assertEquals(0, ride.faultCount)
+    }
+
+    @Test
+    fun `coordinates map through to the ride sample shape`() {
+        val ride = sample(
+            7,
+            at(1_000),
+            speed = 12.5,
+            latitude = 16.991393,
+            longitude = 73.308865,
+        ).toRideSample()
+
+        assertEquals(16.991393, ride.latitudeDeg!!, 0.0)
+        assertEquals(73.308865, ride.longitudeDeg!!, 0.0)
+
+        // Invalid/partial/no-fix coordinates map to no location, as a pair.
+        for ((latitude, longitude) in listOf(
+            16.991393 to null,
+            null to 73.308865,
+            91.0 to 73.308865,
+            0.0 to 0.0,
+        )) {
+            val mapped = sample(8, at(2_000), latitude = latitude, longitude = longitude).toRideSample()
+            assertNull("lat=$latitude lon=$longitude", mapped.latitudeDeg)
+            assertNull("lat=$latitude lon=$longitude", mapped.longitudeDeg)
+        }
+    }
+
+    @Test
+    fun `segmentation carries coordinates into the trimmed group only`() {
+        val result = segment(
+            listOf(
+                // Parked preamble with its own fix: trimmed away, never a
+                // trail point of the ride that follows.
+                sample(1, at(0), speed = 0.0, latitude = 10.0, longitude = 10.0),
+                sample(2, at(30_000), speed = 10.0, latitude = 11.0, longitude = 11.0),
+                // Interior short stop: committed when motion resumes, so
+                // its point stays (but consecutive duplicates collapse).
+                sample(3, at(60_000), speed = 0.0, latitude = 11.0, longitude = 11.0),
+                sample(4, at(90_000), speed = 12.0, latitude = 12.0, longitude = 12.0),
+                // No fix on a committed sample: simply no point for it.
+                sample(5, at(120_000), speed = 12.0),
+                sample(6, at(150_000), speed = 12.0, latitude = 13.0, longitude = 13.0),
+                // Trailing pending tail at end of stream: trimmed away.
+                sample(7, at(180_000), speed = 0.0, latitude = 14.0, longitude = 14.0),
+            ),
+        )
+
+        val group = result.groups.single()
+        assertEquals(listOf(2L, 3L, 4L, 5L, 6L), group.previewSamples.map { it.sequence })
+        // Preview samples themselves carry their coordinates as stored...
+        assertEquals(11.0, group.previewSamples[0].latitudeDeg!!, 0.0)
+        assertEquals(11.0, group.previewSamples[0].longitudeDeg!!, 0.0)
+        // ...including the fix-less committed sample, which stays null.
+        assertNull(group.previewSamples[3].latitudeDeg)
+        assertNull(group.previewSamples[3].longitudeDeg)
+        // ...and the group's trail is exactly the trimmed, deduped path:
+        // preamble (10,10) and tail (14,14) excluded, the repeated interior
+        // point collapsed, the fix-less sample skipped.
+        assertEquals(
+            listOf(
+                TrailPoint(11.0, 11.0),
+                TrailPoint(12.0, 12.0),
+                TrailPoint(13.0, 13.0),
+            ),
+            group.trailPoints,
+        )
+        assertEquals(listOf(2L, 6L), listOf(group.firstSequence, group.lastSequence))
+    }
+
+    @Test
+    fun `the group trail covers the whole ride even when the preview is capped`() {
+        val samples = (1..6).map { index ->
+            sample(
+                index.toLong(),
+                at(index * 10_000L),
+                speed = 15.0,
+                latitude = 10.0 + index,
+                longitude = 20.0 + index,
+            )
+        }
+        val group = segment(
+            samples,
+            config = SyncedSegmentationConfig(nowMs = now, maxPreviewSamples = 2),
+        ).groups.single()
+
+        // The preview is capped, but the trail (and so the End marker) must
+        // reach the last moving sample, not the last previewed one.
+        assertEquals(2, group.previewSamples.size)
+        assertTrue(group.previewTruncated)
+        assertEquals(6, group.trailPoints.size)
+        assertEquals(TrailPoint(16.0, 26.0), group.trailPoints.last())
     }
 
     // --- timestamp rule --------------------------------------------------

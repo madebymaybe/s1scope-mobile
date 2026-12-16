@@ -420,7 +420,9 @@ class RideSessionController private constructor(context: Context) {
 
     private suspend fun recordSample(state: ScooterState, at: Long) {
         val actions = synchronized(sessionLock) {
-            session.onSample(RideInput(at, state.speedKmh, state.odometerKm))
+            // fromState carries the poll's fix (validated) onto the input;
+            // insertSample below re-validates it before writing ride_samples.
+            session.onSample(RideInput.fromState(at, state))
         }
         try {
             for (action in actions) {

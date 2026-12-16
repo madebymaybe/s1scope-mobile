@@ -27,6 +27,13 @@ data class RideSample(
     val charging: Boolean?,
     val vehicleState: String?,
     val faultCount: Int,
+    /**
+     * The scooter's fix at this poll, validated as a pair (both null when
+     * there was no usable fix — see [RideTrail]). Defaults keep the many
+     * test/legacy constructions that predate stored coordinates working.
+     */
+    val latitudeDeg: Double? = null,
+    val longitudeDeg: Double? = null,
 )
 
 data class RideSummary(
@@ -88,6 +95,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                 pack_voltage REAL,
                 motor_current REAL,
                 odometer_km REAL,
+                latitude_deg REAL,
+                longitude_deg REAL,
                 charging INTEGER,
                 vehicle_state TEXT,
                 fault_count INTEGER NOT NULL DEFAULT 0,
@@ -105,12 +114,23 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // Incremental migration: existing rides are kept. v2 adds the relay
         // sync ledger, v3 the end reason of a ride, v4 the odometer column of
-        // the sync ledger.
+        // the sync ledger, v5 the GPS columns of both ledgers.
         if (oldVersion < 2) createSyncTables(db)
         if (oldVersion < 3) db.execSQL("ALTER TABLE rides ADD COLUMN end_reason TEXT")
-        // A database created by the v2 block above already has the v4 schema,
-        // so only a ledger from v2/v3 needs the column added.
+        // A database created by the v2 block above already has the v5 schema,
+        // so only a ledger from v2/v3 needs the odometer column added and
+        // only a ledger from v2..v4 needs the coordinate columns.
         if (oldVersion in 2..3) db.execSQL(SyncSchema.MIGRATION_V4_ADD_ODOMETER_KM)
+        if (oldVersion in 2..4) {
+            db.execSQL(SyncSchema.MIGRATION_V5_ADD_LATITUDE_DEG)
+            db.execSQL(SyncSchema.MIGRATION_V5_ADD_LONGITUDE_DEG)
+        }
+        // ride_samples exists in every version that can reach this upgrade,
+        // and no creation path above adds these columns to it.
+        if (oldVersion < 5) {
+            db.execSQL(RideQueries.MIGRATION_V5_ADD_LATITUDE_DEG)
+            db.execSQL(RideQueries.MIGRATION_V5_ADD_LONGITUDE_DEG)
+        }
     }
 
     fun insertRide(host: String, startedAt: Long): Long =
@@ -160,6 +180,9 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         }
 
     fun insertSample(rideId: Long, state: ScooterState, recordedAt: Long): Long {
+        // Sanitised again here (the poll path already sanitises via
+        // RideInput.fromState) so no caller can persist a half/invalid fix.
+        val (latitudeDeg, longitudeDeg) = RideTrail.sanitizedPair(state.latitude, state.longitude)
         val values = ContentValues().apply {
             put("ride_id", rideId)
             put("recorded_at", recordedAt)
@@ -168,6 +191,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             putNullable("pack_voltage", state.packVoltage)
             putNullable("motor_current", state.motorCurrent)
             putNullable("odometer_km", state.odometerKm)
+            putNullable("latitude_deg", latitudeDeg)
+            putNullable("longitude_deg", longitudeDeg)
             if (state.charging == null) putNull("charging")
             else put("charging", if (state.charging) 1 else 0)
             putNullable("vehicle_state", state.vehicleState)
@@ -252,7 +277,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     fun querySamples(rideId: Long): List<RideSample> {
         val sql = """
             SELECT recorded_at, speed_kmh, battery_percent, pack_voltage,
-                   motor_current, odometer_km, charging, vehicle_state, fault_count
+                   motor_current, odometer_km, charging, vehicle_state, fault_count,
+                   latitude_deg, longitude_deg
             FROM ride_samples
             WHERE ride_id = ?
             ORDER BY recorded_at ASC
@@ -260,6 +286,13 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         return readableDatabase.rawQuery(sql, arrayOf(rideId.toString())).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
+                    // Re-validated as a pair on the way out: rows written
+                    // before v5 read NULL, and a stale/hand-edited invalid
+                    // pair can never become a trail point downstream.
+                    val (latitudeDeg, longitudeDeg) = RideTrail.sanitizedPair(
+                        cursor.doubleOrNull("latitude_deg"),
+                        cursor.doubleOrNull("longitude_deg"),
+                    )
                     add(
                         RideSample(
                             recordedAt = cursor.getLong(cursor.getColumnIndexOrThrow("recorded_at")),
@@ -271,6 +304,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                             charging = cursor.intOrNull("charging")?.let { it == 1 },
                             vehicleState = cursor.stringOrNull("vehicle_state"),
                             faultCount = cursor.getInt(cursor.getColumnIndexOrThrow("fault_count")),
+                            latitudeDeg = latitudeDeg,
+                            longitudeDeg = longitudeDeg,
                         )
                     )
                 }
@@ -305,6 +340,10 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             var inserted = 0
             val scooters = LinkedHashMap<String, ByteArray>()
             for (record in records) {
+                // Sanitised again here (the decoder already sanitises) so a
+                // hand-built SyncedRecord cannot persist a half/invalid fix.
+                val (latitudeDeg, longitudeDeg) =
+                    RideTrail.sanitizedPair(record.latitudeDeg, record.longitudeDeg)
                 val rowId = db.insertWithOnConflict(
                     SyncSchema.TABLE_RECORDS,
                     null,
@@ -318,6 +357,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                         putNullable("battery_percent", record.batteryPercent)
                         putNullable("pack_voltage", record.packVoltage)
                         putNullable("odometer_km", record.odometerKm)
+                        putNullable("latitude_deg", latitudeDeg)
+                        putNullable("longitude_deg", longitudeDeg)
                         put("payload", record.payload)
                         put("received_at", now)
                     },
@@ -443,6 +484,11 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
+                    // As in querySamples: re-validated as a pair on read.
+                    val (latitudeDeg, longitudeDeg) = RideTrail.sanitizedPair(
+                        cursor.doubleOrNull("latitude_deg"),
+                        cursor.doubleOrNull("longitude_deg"),
+                    )
                     add(
                         SyncedSample(
                             sequence = cursor.getLong(0),
@@ -451,6 +497,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
                             batteryPercent = cursor.doubleOrNull("battery_percent"),
                             packVoltage = cursor.doubleOrNull("pack_voltage"),
                             odometerKm = cursor.doubleOrNull("odometer_km"),
+                            latitudeDeg = latitudeDeg,
+                            longitudeDeg = longitudeDeg,
                         )
                     )
                 }
@@ -487,7 +535,9 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
 
     private companion object {
         const val DATABASE_NAME = "s1scope_rides.db"
-        const val DATABASE_VERSION = 4
+
+        /** v5 adds the latitude/longitude columns of both ledgers. */
+        const val DATABASE_VERSION = 5
 
         /** Below this a session never moved. */
         const val MIN_RIDE_SPEED_KMH = 0.5

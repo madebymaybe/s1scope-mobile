@@ -66,6 +66,9 @@ import org.osmdroid.views.overlay.Polygon
  * travel, so the next page scroll cannot jump the camera. The
  * Recenter button is a Compose sibling *outside* the container, so it
  * stays a normal one-tap control, as does Open-in-maps in the card.
+ * The same container (and gate) is reused by the ride-trail maps in
+ * `RideTrailMapView.kt`, which sit in the equally scrollable ride-detail
+ * pages; this file only owns the live fix's marker/camera rules.
  *
  * Attribution: osmdroid 6.1.20 does not add its [CopyrightOverlay] by
  * default (verified against the AAR: MapView/DefaultOverlayManager never
@@ -90,7 +93,7 @@ private val osmdroidConfigLock = Any()
  * round-trip can override these values; every other setting keeps the
  * library default.
  */
-private fun ensureOsmdroidConfigured(context: Context) {
+internal fun ensureOsmdroidConfigured(context: Context) {
     if (osmdroidConfigured) return
     synchronized(osmdroidConfigLock) {
         if (osmdroidConfigured) return
@@ -275,7 +278,7 @@ private fun createLiveLocationMapView(context: Context, holder: LiveLocationMapH
  * gesture ends (last finger up / cancel), tracked by
  * [parentInterceptDisallowed] so the request fires only on changes.
  */
-private class TwoFingerMapContainer(
+internal class TwoFingerMapContainer(
     context: Context,
     private val mapView: MapView,
 ) : FrameLayout(context) {
@@ -398,7 +401,7 @@ private class TwoFingerMapContainer(
     }
 }
 
-private fun Int.toLiveMapPointerAction(): LiveMapPointerAction = when (this) {
+internal fun Int.toLiveMapPointerAction(): LiveMapPointerAction = when (this) {
     MotionEvent.ACTION_DOWN -> LiveMapPointerAction.DOWN
     MotionEvent.ACTION_POINTER_DOWN -> LiveMapPointerAction.POINTER_DOWN
     MotionEvent.ACTION_MOVE -> LiveMapPointerAction.MOVE

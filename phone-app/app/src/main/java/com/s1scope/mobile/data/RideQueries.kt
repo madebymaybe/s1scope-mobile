@@ -9,6 +9,18 @@ package com.s1scope.mobile.data
 object RideQueries {
 
     /**
+     * Ride-log v5: the scooter's reported fix at poll time, stored with each
+     * local sample so a locally recorded ride can draw its trail. Existing
+     * samples keep their data and read NULL here (no location for those
+     * rides), exactly like the synced ledger's v5 columns.
+     */
+    const val MIGRATION_V5_ADD_LATITUDE_DEG =
+        "ALTER TABLE ride_samples ADD COLUMN latitude_deg REAL"
+
+    const val MIGRATION_V5_ADD_LONGITUDE_DEG =
+        "ALTER TABLE ride_samples ADD COLUMN longitude_deg REAL"
+
+    /**
      * Rides that were never closed, oldest first, with the newest sample's
      * values. A process death leaves these behind.
      */

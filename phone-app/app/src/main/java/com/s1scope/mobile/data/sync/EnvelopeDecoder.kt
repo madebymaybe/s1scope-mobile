@@ -8,6 +8,7 @@ import com.olaha.protocol.RecordPayload
 import com.olaha.protocol.SampleFieldId
 import com.olaha.protocol.TelemetryRecord
 import com.olaha.sync.v1.EncryptedBatch
+import com.s1scope.mobile.data.RideTrail
 
 /**
  * Turns one relay batch into storable records.
@@ -41,6 +42,14 @@ object EnvelopeDecoder {
             else -> null
         }
 
+        // GPS is a pair: a latitude without a usable longitude (or the
+        // (0, 0) "no fix" default, or an out-of-range/non-finite value) is
+        // stored as no location at all, never as half a point.
+        val fix = RideTrail.validPoint(
+            number(SampleFieldId.LATITUDE_DEG),
+            number(SampleFieldId.LONGITUDE_DEG),
+        )
+
         return SyncedRecord(
             scooterId = record.scooterId.bytes,
             sequence = record.sequence,
@@ -54,6 +63,8 @@ object EnvelopeDecoder {
             // The node samples this inside the payload; without it a synced
             // ride can never show distance, average speed or efficiency.
             odometerKm = number(SampleFieldId.ODOMETER_KM),
+            latitudeDeg = fix?.latitude,
+            longitudeDeg = fix?.longitude,
         )
     }
 }

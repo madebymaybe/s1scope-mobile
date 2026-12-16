@@ -22,12 +22,43 @@ data class RideRecorderConfig(
     val odometerToleranceKm: Double = 0.02,
 )
 
-/** One polled observation fed into the recorder. */
+/**
+ * One polled observation fed into the recorder.
+ *
+ * [latitudeDeg]/[longitudeDeg] are the scooter's reported fix at poll time,
+ * already sanitised as a pair by [fromState] (both null when there is no
+ * usable fix — see [RideTrail]). The recorder's motion decision deliberately
+ * ignores them: a changing GPS position alone neither starts nor keeps alive
+ * a ride (speed/odometer still decide that), so coordinates are carried on
+ * the input purely so the caller can persist them with the sample it writes
+ * for the recorder's Start/Append actions.
+ */
 data class RideInput(
     val at: Long,
     val speedKmh: Double?,
     val odometerKm: Double?,
-)
+    val latitudeDeg: Double? = null,
+    val longitudeDeg: Double? = null,
+) {
+    companion object {
+        /**
+         * The recorder input for one poll of [state] at [at]: speed and
+         * odometer as reported, coordinates only when [state] carries a
+         * valid fix at this poll (finite, in range, not `(0, 0)`); otherwise
+         * both coordinates are null and the sample stores "no location".
+         */
+        fun fromState(at: Long, state: ScooterState): RideInput {
+            val point = RideTrail.validPoint(state.latitude, state.longitude)
+            return RideInput(
+                at = at,
+                speedKmh = state.speedKmh,
+                odometerKm = state.odometerKm,
+                latitudeDeg = point?.latitude,
+                longitudeDeg = point?.longitude,
+            )
+        }
+    }
+}
 
 /** What the caller (and the database) should do with this sample. */
 sealed interface RideAction {

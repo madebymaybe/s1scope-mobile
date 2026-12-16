@@ -39,6 +39,16 @@ class EnvelopeDecoderTest {
         ),
     )
 
+    private fun sampleWithFields(sequence: Long, fields: List<SampleField>): TelemetryRecord =
+        TelemetryRecord(
+            kind = RecordKind.SAMPLE,
+            scooterId = scooter,
+            sequence = sequence,
+            monotonicNanos = sequence * 10,
+            wallClockMillis = 1_000 + sequence,
+            payload = RecordPayload.Sample(fields),
+        )
+
     private fun batch(records: List<TelemetryRecord>, envelopeVersion: Int = DevEnvelope.VERSION) =
         EncryptedBatch.newBuilder()
             .setBatchId(ByteString.copyFromUtf8("batch"))
@@ -64,6 +74,9 @@ class EnvelopeDecoderTest {
         assertEquals(51.2, record.packVoltage!!, 0.0)
         // The odometer lives inside the payload; the ledger must persist it.
         assertEquals(1234.5, record.odometerKm!!, 1e-9)
+        // This sample carries no GPS fields: no location is stored.
+        assertNull(record.latitudeDeg)
+        assertNull(record.longitudeDeg)
         assertTrue(record.scooterId.contentEquals(scooter.bytes))
 
         // The stored payload is the canonical record body and round-trips.
@@ -92,6 +105,87 @@ class EnvelopeDecoderTest {
         assertNull(decoded[0].batteryPercent)
         assertNull(decoded[0].packVoltage)
         assertNull(decoded[0].odometerKm)
+        assertNull(decoded[0].latitudeDeg)
+        assertNull(decoded[0].longitudeDeg)
+    }
+
+    @Test
+    fun `a valid GPS fix in the payload is decoded onto the record`() {
+        val record = sampleWithFields(
+            9,
+            listOf(
+                SampleField(SampleFieldId.SPEED_KMH, FieldValue.F64(21.5)),
+                SampleField(SampleFieldId.LATITUDE_DEG, FieldValue.F64(16.991393)),
+                SampleField(SampleFieldId.LONGITUDE_DEG, FieldValue.F64(73.308865)),
+            ),
+        )
+
+        val decoded = EnvelopeDecoder.toSyncedRecord(record)
+        assertEquals(16.991393, decoded.latitudeDeg!!, 1e-9)
+        assertEquals(73.308865, decoded.longitudeDeg!!, 1e-9)
+        // ...and through a whole batch, not just the single-record mapping.
+        assertEquals(16.991393, EnvelopeDecoder.decode(batch(listOf(record)))[0].latitudeDeg!!, 1e-9)
+    }
+
+    @Test
+    fun `an absent or partial GPS fix stores no location`() {
+        val partials = listOf(
+            // Latitude only.
+            listOf(SampleField(SampleFieldId.LATITUDE_DEG, FieldValue.F64(16.991393))),
+            // Longitude only.
+            listOf(SampleField(SampleFieldId.LONGITUDE_DEG, FieldValue.F64(73.308865))),
+            // Neither field (a normal pre-GPS sample).
+            listOf(SampleField(SampleFieldId.SPEED_KMH, FieldValue.F64(21.5))),
+        )
+        for (fields in partials) {
+            val decoded = EnvelopeDecoder.toSyncedRecord(sampleWithFields(1, fields))
+            assertNull("fields=$fields", decoded.latitudeDeg)
+            assertNull("fields=$fields", decoded.longitudeDeg)
+        }
+    }
+
+    @Test
+    fun `an invalid GPS fix stores no location at all`() {
+        val invalidFixes = listOf(
+            91.0 to 73.308865, // latitude out of range
+            -90.5 to 73.308865,
+            16.991393 to 181.0, // longitude out of range
+            16.991393 to -180.5,
+            Double.NaN to 73.308865, // non-finite
+            16.991393 to Double.POSITIVE_INFINITY,
+            0.0 to 0.0, // the "no fix" default pair
+            -0.0 to -0.0,
+        )
+        for ((latitude, longitude) in invalidFixes) {
+            val decoded = EnvelopeDecoder.toSyncedRecord(
+                sampleWithFields(
+                    1,
+                    listOf(
+                        SampleField(SampleFieldId.LATITUDE_DEG, FieldValue.F64(latitude)),
+                        SampleField(SampleFieldId.LONGITUDE_DEG, FieldValue.F64(longitude)),
+                    ),
+                ),
+            )
+            assertNull("lat=$latitude lon=$longitude", decoded.latitudeDeg)
+            assertNull("lat=$latitude lon=$longitude", decoded.longitudeDeg)
+        }
+    }
+
+    @Test
+    fun `boundary coordinates are a valid fix, a single zero axis is not the no-fix pair`() {
+        for ((latitude, longitude) in listOf(90.0 to 180.0, -90.0 to -180.0, 0.0 to 73.308865, 16.991393 to 0.0)) {
+            val decoded = EnvelopeDecoder.toSyncedRecord(
+                sampleWithFields(
+                    1,
+                    listOf(
+                        SampleField(SampleFieldId.LATITUDE_DEG, FieldValue.F64(latitude)),
+                        SampleField(SampleFieldId.LONGITUDE_DEG, FieldValue.F64(longitude)),
+                    ),
+                ),
+            )
+            assertEquals("lat=$latitude lon=$longitude", latitude, decoded.latitudeDeg!!, 0.0)
+            assertEquals("lat=$latitude lon=$longitude", longitude, decoded.longitudeDeg!!, 0.0)
+        }
     }
 
     @Test

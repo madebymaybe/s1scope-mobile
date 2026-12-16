@@ -12,6 +12,14 @@ package com.s1scope.mobile.data.sync
  * distance, average speed and efficiency summaries need. It stays null for a
  * record whose payload did not carry the odometer (delta encoding only sends
  * changed fields) or for rows stored before the ledger had the column.
+ *
+ * [latitudeDeg]/[longitudeDeg] are decoded the same way from
+ * [com.olaha.protocol.SampleFieldId.LATITUDE_DEG] /
+ * [com.olaha.protocol.SampleFieldId.LONGITUDE_DEG] and validated as a pair by
+ * the decoder (see `RideTrail` in the data package): both are set only for a
+ * finite, in-range fix that is not `(0, 0)`, otherwise both stay null — a
+ * record that carried only one coordinate, or a bogus one, stores no location
+ * rather than half a position. They are the trail points of a synced ride.
  */
 data class SyncedRecord(
     val scooterId: ByteArray,
@@ -24,6 +32,8 @@ data class SyncedRecord(
     val batteryPercent: Double? = null,
     val packVoltage: Double? = null,
     val odometerKm: Double? = null,
+    val latitudeDeg: Double? = null,
+    val longitudeDeg: Double? = null,
 )
 
 /** Contiguous, durably stored watermark for one scooter. */

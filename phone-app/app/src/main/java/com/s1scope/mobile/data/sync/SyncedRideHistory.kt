@@ -4,6 +4,8 @@ import com.s1scope.mobile.data.RideRecorderConfig
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummaryAccumulator
 import com.s1scope.mobile.data.RideSummaryStats
+import com.s1scope.mobile.data.RideTrail
+import com.s1scope.mobile.data.TrailPoint
 
 /**
  * One stored relay record as the history detail shows it.
@@ -20,23 +22,33 @@ data class SyncedSample(
     val batteryPercent: Double? = null,
     val packVoltage: Double? = null,
     val odometerKm: Double? = null,
+    /** Validated GPS fix of this record (both null when it had none). */
+    val latitudeDeg: Double? = null,
+    val longitudeDeg: Double? = null,
 ) {
     /**
      * The shape [RideSummaryAccumulator] consumes. Motor current and vehicle
      * state are not stored for relay records; the odometer is, when the node
-     * sampled it into the payload.
+     * sampled it into the payload. Coordinates are carried through (as a
+     * validated pair) so a synced sample and a local sample are
+     * interchangeable for trail extraction.
      */
-    fun toRideSample(): RideSample = RideSample(
-        recordedAt = recordedAt,
-        speedKmh = speedKmh,
-        batteryPercent = batteryPercent,
-        packVoltage = packVoltage,
-        motorCurrent = null,
-        odometerKm = odometerKm,
-        charging = null,
-        vehicleState = null,
-        faultCount = 0,
-    )
+    fun toRideSample(): RideSample {
+        val fix = RideTrail.validPoint(latitudeDeg, longitudeDeg)
+        return RideSample(
+            recordedAt = recordedAt,
+            speedKmh = speedKmh,
+            batteryPercent = batteryPercent,
+            packVoltage = packVoltage,
+            motorCurrent = null,
+            odometerKm = odometerKm,
+            charging = null,
+            vehicleState = null,
+            faultCount = 0,
+            latitudeDeg = fix?.latitude,
+            longitudeDeg = fix?.longitude,
+        )
+    }
 }
 
 /**
@@ -127,6 +139,16 @@ data class SyncedSegmentationConfig(
  * unusable timestamp, so the summary can be honest about what it could not
  * time. Groups with no moving sample are never created, so
  * [movingSampleCount] is always at least one.
+ *
+ * [trailPoints] is the ride's GPS trail over exactly the trimmed records:
+ * valid fixes in recorded order with consecutive duplicates removed (see
+ * `RideTrail`), collected while segmenting rather than derived from
+ * [previewSamples] at display time, because the preview is capped — deriving
+ * the trail from it would truncate a long ride and put its end marker at the
+ * last *previewed* sample instead of the last moving one. Unlike the
+ * preview it is not capped (the 100k-record paging ceiling bounds it), and
+ * parked records trimmed from either end contribute nothing, while a short
+ * interior stop that was committed keeps its point.
  */
 data class SyncedRideGroup(
     val index: Int,
@@ -143,6 +165,8 @@ data class SyncedRideGroup(
     val precedingGaps: List<SyncGap> = emptyList(),
     /** Records whose wall clock was unusable for duration and grouping. */
     val untimedSampleCount: Int = 0,
+    /** Valid fixes of the trimmed records, in order (see the class doc). */
+    val trailPoints: List<TrailPoint> = emptyList(),
 )
 
 /** Everything a finished segmentation produced. */
@@ -227,6 +251,9 @@ class SyncedRideSegmenter(
 
     private var accumulator: RideSummaryAccumulator? = null
     private var preview = mutableListOf<SyncedSample>()
+
+    /** Valid fixes of committed samples only; see [SyncedRideGroup.trailPoints]. */
+    private var trail = mutableListOf<TrailPoint>()
     private var firstSequence = 0L
     private var lastSequence = 0L
     private var startedAt: Long? = null
@@ -327,6 +354,7 @@ class SyncedRideSegmenter(
     private fun start(sample: SyncedSample) {
         accumulator = RideSummaryAccumulator(packCapacityWh)
         preview = mutableListOf()
+        trail = mutableListOf()
         pendingTail.clear()
         firstSequence = sample.sequence
         lastSequence = sample.sequence
@@ -368,6 +396,12 @@ class SyncedRideSegmenter(
         }
         if (isMoving(sample)) movingCount++
         if (preview.size < config.maxPreviewSamples) preview += sample
+        // Only committed samples reach this point (append is never called
+        // for dropped parked records or a discarded pending tail), so the
+        // trail is trimmed exactly like the stats. Invalid fixes are
+        // dropped and consecutive duplicates collapsed, matching RideTrail.
+        val point = RideTrail.validPoint(sample.latitudeDeg, sample.longitudeDeg)
+        if (point != null && trail.lastOrNull() != point) trail += point
     }
 
     private fun flush() {
@@ -389,6 +423,7 @@ class SyncedRideSegmenter(
                 previewTruncated = sampleCount > preview.size,
                 precedingGaps = pendingGaps.toList(),
                 untimedSampleCount = untimedCount,
+                trailPoints = trail.toList(),
             )
             pendingGaps.clear()
         }
@@ -397,6 +432,7 @@ class SyncedRideSegmenter(
         // and no no-motion group is presented as a ride.
         accumulator = null
         preview = mutableListOf()
+        trail = mutableListOf()
         lastMovingAt = null
     }
 

@@ -43,8 +43,10 @@ class SyncLedgerSqlTest {
             ps.setNull(7, Types.REAL)
             ps.setNull(8, Types.REAL)
             ps.setNull(9, Types.REAL)
-            ps.setBytes(10, byteArrayOf(1, 2))
-            ps.setLong(11, 0)
+            ps.setNull(10, Types.REAL)
+            ps.setNull(11, Types.REAL)
+            ps.setBytes(12, byteArrayOf(1, 2))
+            ps.setLong(13, 0)
             ps.executeUpdate() > 0
         }
 
@@ -56,6 +58,8 @@ class SyncLedgerSqlTest {
         battery: Double?,
         voltage: Double?,
         odometer: Double? = null,
+        latitude: Double? = null,
+        longitude: Double? = null,
     ) {
         db.prepareStatement(SyncSchema.SQL_INSERT_RECORD).use { ps ->
             ps.setString(1, scooterHex)
@@ -67,8 +71,10 @@ class SyncLedgerSqlTest {
             if (battery == null) ps.setNull(7, Types.REAL) else ps.setDouble(7, battery)
             if (voltage == null) ps.setNull(8, Types.REAL) else ps.setDouble(8, voltage)
             if (odometer == null) ps.setNull(9, Types.REAL) else ps.setDouble(9, odometer)
-            ps.setBytes(10, byteArrayOf(1, 2))
-            ps.setLong(11, 0)
+            if (latitude == null) ps.setNull(10, Types.REAL) else ps.setDouble(10, latitude)
+            if (longitude == null) ps.setNull(11, Types.REAL) else ps.setDouble(11, longitude)
+            ps.setBytes(12, byteArrayOf(1, 2))
+            ps.setLong(13, 0)
             ps.executeUpdate()
         }
     }
@@ -93,6 +99,24 @@ class SyncLedgerSqlTest {
                     while (rs.next()) {
                         val odometer = rs.getDouble(6)
                         add(if (rs.wasNull()) null else odometer)
+                    }
+                }
+            }
+        }
+
+    /** Latitude/longitude pairs (columns 7/8) of one scooter's page, in order. */
+    private fun coordinatePage(scooterHex: String): List<Pair<Double?, Double?>> =
+        db.prepareStatement(SyncSchema.SQL_SELECT_SYNCED_RECORDS_PAGE).use { ps ->
+            ps.setString(1, scooterHex)
+            ps.setLong(2, Long.MIN_VALUE)
+            ps.setInt(3, 100)
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        val latitude = rs.getDouble(7)
+                        val latitudeOrNull = if (rs.wasNull()) null else latitude
+                        val longitude = rs.getDouble(8)
+                        add(latitudeOrNull to if (rs.wasNull()) null else longitude)
                     }
                 }
             }
@@ -190,6 +214,26 @@ class SyncLedgerSqlTest {
         // A record whose payload did not carry the odometer stays NULL, so the
         // distance accumulator sees a dropout instead of a fake zero.
         assertEquals(listOf(1234.5, null, 1235.0), odometerPage("aa"))
+    }
+
+    @Test
+    fun `the coordinate columns round-trip through the page query`() {
+        insertSampleRecord(
+            "aa", 1, 1_000, speed = 10.0, battery = 80.0, voltage = 57.0,
+            latitude = 16.991393, longitude = 73.308865,
+        )
+        insertSampleRecord("aa", 2, 2_000, speed = 10.0, battery = 79.0, voltage = 57.0)
+        insertSampleRecord(
+            "aa", 3, 3_000, speed = 10.0, battery = 78.0, voltage = 57.0,
+            latitude = 16.992, longitude = 73.309,
+        )
+
+        // A record with no stored fix stays NULL/NULL (no location), exactly
+        // like a missing odometer stays NULL instead of a fake zero.
+        assertEquals(
+            listOf(16.991393 to 73.308865, null to null, 16.992 to 73.309),
+            coordinatePage("aa"),
+        )
     }
 
     @Test

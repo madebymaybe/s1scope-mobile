@@ -32,6 +32,8 @@ object SyncSchema {
             battery_percent REAL,
             pack_voltage REAL,
             odometer_km REAL,
+            latitude_deg REAL,
+            longitude_deg REAL,
             payload BLOB NOT NULL,
             received_at INTEGER NOT NULL
         )
@@ -62,8 +64,9 @@ object SyncSchema {
     const val SQL_INSERT_RECORD =
         "INSERT OR IGNORE INTO $TABLE_RECORDS " +
             "($COL_SCOOTER_ID, $COL_SEQUENCE, kind, monotonic_ns, wall_ms, " +
-            "speed_kmh, battery_percent, pack_voltage, odometer_km, payload, received_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "speed_kmh, battery_percent, pack_voltage, odometer_km, " +
+            "latitude_deg, longitude_deg, payload, received_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
     /**
      * Relay-ledger v4: the odometer is sampled inside the node payload, and
@@ -74,6 +77,19 @@ object SyncSchema {
      */
     const val MIGRATION_V4_ADD_ODOMETER_KM =
         "ALTER TABLE $TABLE_RECORDS ADD COLUMN odometer_km REAL"
+
+    /**
+     * Relay-ledger v5: the node's GPS fix (protocol fields 31/32) is stored
+     * flattened next to the payload so a synced ride can draw its trail.
+     * Existing rows keep their data and read NULL here (no location shown),
+     * because the old payload is still intact but was not decoded for these
+     * fields when it was stored.
+     */
+    const val MIGRATION_V5_ADD_LATITUDE_DEG =
+        "ALTER TABLE $TABLE_RECORDS ADD COLUMN latitude_deg REAL"
+
+    const val MIGRATION_V5_ADD_LONGITUDE_DEG =
+        "ALTER TABLE $TABLE_RECORDS ADD COLUMN longitude_deg REAL"
 
     /** Streams stored sequences above a watermark in ascending order. */
     const val SQL_SEQUENCES_ABOVE =
@@ -114,7 +130,8 @@ object SyncSchema {
      * streamed instead of materialised at once.
      */
     const val SQL_SELECT_SYNCED_RECORDS_PAGE =
-        "SELECT $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, pack_voltage, odometer_km " +
+        "SELECT $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, pack_voltage, odometer_km, " +
+            "latitude_deg, longitude_deg " +
             "FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ? AND $COL_SEQUENCE > ? " +
             "ORDER BY $COL_SEQUENCE ASC LIMIT ?"
 }

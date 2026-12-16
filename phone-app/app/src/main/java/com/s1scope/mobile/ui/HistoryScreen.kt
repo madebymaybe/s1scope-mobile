@@ -45,6 +45,7 @@ import com.s1scope.mobile.data.EfficiencyHint
 import com.s1scope.mobile.data.RideSample
 import com.s1scope.mobile.data.RideSummary
 import com.s1scope.mobile.data.RideSummaryStats
+import com.s1scope.mobile.data.RideTrail
 import com.s1scope.mobile.data.sync.SyncGap
 import java.time.LocalDate
 
@@ -420,12 +421,35 @@ fun RideDetailScreen(
             // The raw samples stay available but secondary: collapsed until
             // the user asks for them.
             var samplesExpanded by rememberSaveable(ride.id) { mutableStateOf(false) }
+            // The travelled path, in recorded order. Empty for rides
+            // recorded before coordinates were stored (or with no fix):
+            // those show no map, only the one-line note below.
+            val trailPoints = remember(viewModel.selectedRideSamples) {
+                RideTrail.fromRideSamples(viewModel.selectedRideSamples)
+            }
             LazyColumn(
                 modifier = Modifier.padding(padding).fillMaxSize(),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item { RideSummaryCard(ride, viewModel.selectedRideStats) }
+                if (trailPoints.isNotEmpty()) {
+                    item(key = "trail-${ride.id}") {
+                        Card(Modifier.fillMaxWidth()) {
+                            Box(Modifier.padding(16.dp)) {
+                                RideTrailSection(trailPoints, Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+                } else if (!viewModel.rideDetailLoading && viewModel.selectedRideSamples.isNotEmpty()) {
+                    item(key = "trail-none-${ride.id}") {
+                        Text(
+                            "No location recorded for this ride.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 item {
                     SamplesToggle(
                         count = viewModel.selectedRideSamples.size,
