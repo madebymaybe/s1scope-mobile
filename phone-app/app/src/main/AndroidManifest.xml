@@ -14,6 +14,30 @@
     <!-- Partial wake lock + Wi-Fi lock so an active ride's polls are not deferred with the screen off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- BLE unlock (experimental): BLE is optional hardware, so apps without
+         it can still install and use telemetry. Legacy permissions are
+         install-time only up to API 30; API 31+ uses the runtime
+         SCAN/CONNECT/ADVERTISE permissions requested at the moment of use.
+         neverForLocation lets API 31+ scanning run without location. -->
+    <uses-feature
+        android:name="android.hardware.bluetooth_le"
+        android:required="false" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher"
@@ -37,6 +61,14 @@
             android:name=".service.RideRecordingService"
             android:exported="false"
             android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
+
+        <!-- Advertises this phone for scooter proximity unlock while the user
+             has the toggle on. Started/stopped explicitly from the UI only. -->
+        <service
+            android:name=".ble.BleProximityService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
             android:stopWithTask="false" />
 
         <!-- Shares the rotating log files from filesDir/logs without exposing the dir. -->

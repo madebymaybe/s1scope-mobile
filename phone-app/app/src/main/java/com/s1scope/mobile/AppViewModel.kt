@@ -38,6 +38,12 @@ import com.s1scope.mobile.data.sync.RelaySyncConfig
 import com.s1scope.mobile.data.sync.SyncEndpointInputs
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncRepository
+import com.s1scope.mobile.ble.BleProximityAdvertisingState
+import com.s1scope.mobile.ble.BleProximityService
+import com.s1scope.mobile.ble.BleProximityStatus
+import com.s1scope.mobile.ble.BleUnlockClient
+import com.s1scope.mobile.ble.BleUnlockProgress
+import com.s1scope.mobile.data.ble.BleUnlockAuth
 import com.s1scope.mobile.data.sync.SyncStatus
 import com.s1scope.mobile.data.sync.SyncedHistoryPaging
 import com.s1scope.mobile.data.sync.SyncedRideGroup
@@ -75,6 +81,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsStore = SettingsStore(application)
     private val controller = RideSessionController.get(application)
+    private val bleUnlockClient = BleUnlockClient(application)
+    private var bleUnlockJob: Job? = null
     // Shares the controller's battery-health hysteresis state, so the
     // connect-probe state and the poll-loop state present health as one
     // continuous (non-flapping) series.
@@ -288,6 +296,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var packCapacityMessage by mutableStateOf<String?>(null)
         private set
 
+    // BLE unlock (experimental). The secret itself is never mirrored into
+    // Compose state beyond the transient input field: after a save the field
+    // is blanked and only "saved" is shown, so the value is not echoed back.
+    var bleSecretInput by mutableStateOf("")
+    var bleSecretSaved by mutableStateOf(false)
+        private set
+    var bleSecretError by mutableStateOf<String?>(null)
+        private set
+    var bleSecretMessage by mutableStateOf<String?>(null)
+        private set
+
+    /** Mirrors [BleUnlockClient.state] for the connection screen. */
+    var bleUnlockProgress by mutableStateOf<BleUnlockProgress>(BleUnlockProgress.Idle)
+        private set
+
+    /** Persisted user toggle for proximity advertising (service-driven). */
+    var bleProximityEnabled by mutableStateOf(false)
+        private set
+    var bleProximityError by mutableStateOf<String?>(null)
+        private set
+
+    /** Live proximity advertising state from [BleProximityService]. */
+    val bleProximityStatus: StateFlow<BleProximityAdvertisingState>
+        get() = BleProximityStatus.state
+
     // Relay sync form and history.
     var relayHostInput by mutableStateOf("")
     var relayPortInput by mutableStateOf(RelaySyncConfig.DEFAULT_PORT.toString())
@@ -371,6 +404,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         packCapacityWh = settingsStore.packCapacityWh()
         packCapacityWhInput = packCapacityWh?.let(PackCapacityRules::format) ?: ""
+
+        // BLE unlock: only the saved/not-saved fact is loaded (never the
+        // secret value into the form), plus the persisted proximity toggle.
+        // The proximity service is deliberately NOT (re)started here: it
+        // starts only from the user's explicit toggle tap, never from the
+        // background/startup.
+        bleSecretSaved = settingsStore.hasBleSecret()
+        bleProximityEnabled = settingsStore.isBleProximityEnabled()
+        viewModelScope.launch {
+            bleUnlockClient.state.collect { progress -> bleUnlockProgress = progress }
+        }
 
         val relay = settingsStore.loadRelay()
         relayConfig = relay
@@ -923,6 +967,145 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         loadHistory()
     }
 
+    // --- BLE unlock (experimental) -------------------------------------------
+
+    /** Filters the secret field to hex characters; drops stale feedback. */
+    fun onBleSecretInputChange(raw: String) {
+        bleSecretInput = raw
+            .filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+            .take(BleUnlockAuth.SECRET_HEX_LENGTH)
+        bleSecretError = null
+        bleSecretMessage = null
+    }
+
+    /**
+     * Validates and saves the BLE secret. On success the input field is
+     * blanked (the UI shows a masked "saved" state instead of echoing the
+     * secret back) and only the fact of saving is logged — never the value.
+     */
+    fun saveBleSecret() {
+        val parsed = BleUnlockAuth.parseSecretHex(bleSecretInput)
+        if (parsed == null) {
+            bleSecretError =
+                "Enter exactly 64 hex characters (32 bytes), like the secret on the scooter."
+            bleSecretMessage = null
+            return
+        }
+        settingsStore.saveBleSecretHex(BleUnlockAuth.formatSecretHex(parsed))
+        parsed.fill(0)
+        bleSecretInput = ""
+        bleSecretSaved = true
+        bleSecretError = null
+        bleSecretMessage = "BLE secret saved on this phone."
+        AppLog.i(TAG_BLE, "BLE secret saved on this phone")
+    }
+
+    /**
+     * Clears the saved BLE secret and stops proximity advertising (the
+     * service also stops itself, but the toggle is turned off here so the
+     * persisted state and the service agree). The proximity counter is
+     * intentionally kept: resetting it would make ads look stale.
+     */
+    fun clearBleSecret() {
+        settingsStore.clearBleSecretHex()
+        bleSecretInput = ""
+        bleSecretSaved = false
+        bleSecretError = null
+        if (bleProximityEnabled) {
+            setBleProximityAdvertising(false)
+        }
+        bleSecretMessage = "BLE secret cleared."
+        AppLog.i(TAG_BLE, "BLE secret cleared on this phone")
+    }
+
+    /**
+     * Runs one BLE connection-unlock attempt with the saved secret. The
+     * client suspends on GATT callbacks (no thread is blocked), so launching
+     * on the ViewModel scope is correct; progress is mirrored from
+     * [BleUnlockClient.state]. Permission checks/requests happen in the UI
+     * at the moment of the tap, before this is called.
+     */
+    fun unlockViaBle() {
+        val progress = bleUnlockProgress
+        if (
+            progress is BleUnlockProgress.Scanning ||
+            progress is BleUnlockProgress.Connecting ||
+            progress is BleUnlockProgress.Authenticating
+        ) {
+            return
+        }
+        val secret = settingsStore.bleSecretBytes()
+        if (secret == null) {
+            bleUnlockClient.reportFailure(
+                "Save a valid BLE secret first (64 hex characters).",
+            )
+            return
+        }
+        bleUnlockJob = viewModelScope.launch {
+            val outcome = bleUnlockClient.unlock(secret)
+            secret.fill(0)
+            val message = when (outcome) {
+                is BleUnlockProgress.Done -> outcome.message
+                is BleUnlockProgress.Failed -> outcome.message
+                else -> "cancelled"
+            }
+            AppLog.i(TAG_BLE, "BLE unlock finished: $message")
+        }
+    }
+
+    /** Honest denial message when the runtime permission request is refused. */
+    fun onBlePermissionsDenied(forProximity: Boolean) {
+        if (forProximity) {
+            bleProximityError =
+                "Bluetooth permission denied — proximity advertising needs the Bluetooth " +
+                    "permission (Nearby devices on Android 12+)."
+            AppLog.w(TAG_BLE, "BLE proximity permission denied")
+        } else {
+            bleUnlockClient.reportFailure(
+                "Bluetooth permission denied — BLE unlock needs the Bluetooth permission " +
+                    "(Nearby devices on Android 12+; Location is also used for BLE scanning " +
+                    "on Android 11 and older).",
+            )
+            AppLog.w(TAG_BLE, "BLE unlock permission denied")
+        }
+    }
+
+    /**
+     * The proximity toggle. Turning it on explicitly starts the foreground
+     * advertising service (the only place it is ever started); turning it
+     * off persists the choice and stops the service. Requires a valid saved
+     * secret; a start failure flips the toggle back off with an explanation.
+     */
+    fun setBleProximityAdvertising(enabled: Boolean) {
+        if (!enabled) {
+            bleProximityEnabled = false
+            settingsStore.setBleProximityEnabled(false)
+            bleProximityError = null
+            BleProximityService.stop(getApplication())
+            AppLog.i(TAG_BLE, "BLE proximity advertising turned off")
+            return
+        }
+        if (!settingsStore.hasBleSecret()) {
+            bleProximityEnabled = false
+            bleProximityError =
+                "Save a valid BLE secret before advertising for proximity unlock."
+            return
+        }
+        bleProximityEnabled = true
+        settingsStore.setBleProximityEnabled(true)
+        bleProximityError = null
+        try {
+            BleProximityService.start(getApplication())
+            AppLog.i(TAG_BLE, "BLE proximity advertising turned on")
+        } catch (error: Exception) {
+            bleProximityEnabled = false
+            settingsStore.setBleProximityEnabled(false)
+            bleProximityError =
+                "Could not start proximity advertising. See the app log for details."
+            AppLog.w(TAG_BLE, "BLE proximity start failed: ${error.message}")
+        }
+    }
+
     /**
      * Validates, persists and applies the relay form; restarts the client.
      *
@@ -1092,12 +1275,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         discovery.stop()
         relayClient.stop()
+        // The BLE proximity service is intentionally left running: it is an
+        // explicit user toggle with its own foreground notification, not
+        // tied to this ViewModel's lifetime. The connection-unlock client
+        // holds no resources between runs. The secret is never logged here.
         // The session controller owns polling and the database now; an
         // activity going away must not stop a ride or close the shared DB.
     }
 
     private companion object {
         const val TAG_CONNECT = "Connection"
+        const val TAG_BLE = "BleUnlock"
 
         /** Enough for five digits and two decimals, e.g. "1170.25". */
         const val MAX_PACK_CAPACITY_INPUT = 8

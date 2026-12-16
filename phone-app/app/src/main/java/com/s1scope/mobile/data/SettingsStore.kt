@@ -1,6 +1,8 @@
 package com.s1scope.mobile.data
 
 import android.content.Context
+import com.s1scope.mobile.data.ble.BleUnlockAuth
+import com.s1scope.mobile.data.ble.ProximityCounterRules
 import com.s1scope.mobile.data.sync.PhoneId
 import com.s1scope.mobile.data.sync.RelaySyncConfig
 
@@ -57,6 +59,69 @@ class SettingsStore(context: Context) {
         }.apply()
     }
 
+    // --- BLE unlock (experimental) -------------------------------------------
+    //
+    // The 32-byte shared secret is stored as normalised lowercase hex, like
+    // the scooter's `ble_secret_hex`. It is never logged anywhere (callers
+    // log only provisioned/not-provisioned). The proximity counter is a
+    // persisted Long that only ever increases: the scooter rejects any
+    // counter <= the last one it accepted, so it must survive restarts and
+    // must NOT be reset when the secret changes/clears (a reset would make
+    // advertisements look stale until the counter passes the scooter again).
+
+    /** The saved BLE secret as normalised lowercase hex, or "" when unset. */
+    fun bleSecretHex(): String =
+        (prefs.getString(KEY_BLE_SECRET_HEX, "") ?: "").trim().lowercase()
+
+    /** The saved secret bytes, or null when unset/invalid (never logged). */
+    fun bleSecretBytes(): ByteArray? = BleUnlockAuth.parseSecretHex(bleSecretHex())
+
+    /** True when a valid 32-byte secret is saved. */
+    fun hasBleSecret(): Boolean = bleSecretBytes() != null
+
+    /**
+     * Persists an already-validated secret. Normalises to trimmed lowercase
+     * hex; an invalid value is stored as-is only if it parses — validation
+     * is the caller's job ([BleUnlockAuth.parseSecretHex]) and this refuses
+     * anything that does not parse, storing "" instead.
+     */
+    fun saveBleSecretHex(rawHex: String) {
+        val parsed = BleUnlockAuth.parseSecretHex(rawHex)
+        val stored = parsed?.let(BleUnlockAuth::formatSecretHex) ?: ""
+        prefs.edit().putString(KEY_BLE_SECRET_HEX, stored).apply()
+    }
+
+    /** Removes the saved secret. The proximity counter is deliberately kept. */
+    fun clearBleSecretHex() {
+        prefs.edit().remove(KEY_BLE_SECRET_HEX).apply()
+    }
+
+    /** Last handed-out proximity counter (0 when none has been issued). */
+    fun bleProximityCounter(): Long =
+        prefs.getLong(KEY_BLE_PROXIMITY_COUNTER, 0L).coerceAtLeast(0L)
+
+    /**
+     * Atomically increments and persists the proximity counter, returning
+     * the new value. Synchronized on a process-wide lock so concurrent
+     * callers (ViewModel, service, multiple store instances) can never be
+     * handed the same value; a synchronous `commit()` persists it before
+     * the value is used in an advertisement, so a crash right after cannot
+     * reuse it.
+     */
+    fun incrementBleProximityCounter(): Long = synchronized(COUNTER_LOCK) {
+        val next = ProximityCounterRules.next(bleProximityCounter())
+        prefs.edit().putLong(KEY_BLE_PROXIMITY_COUNTER, next).commit()
+        next
+    }
+
+    /** Whether the user left "advertise for proximity unlock" on. */
+    fun isBleProximityEnabled(): Boolean =
+        prefs.getBoolean(KEY_BLE_PROXIMITY_ENABLED, false)
+
+    fun setBleProximityEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BLE_PROXIMITY_ENABLED, enabled).apply()
+    }
+
     // --- relay sync -------------------------------------------------------
 
     /**
@@ -108,5 +173,11 @@ class SettingsStore(context: Context) {
         const val KEY_PHONE_ID = "phone_id"
         const val KEY_RECORDING_ENABLED = "recording_enabled"
         const val KEY_PACK_CAPACITY_WH = "pack_capacity_wh"
+        const val KEY_BLE_SECRET_HEX = "ble_secret_hex"
+        const val KEY_BLE_PROXIMITY_COUNTER = "ble_proximity_counter"
+        const val KEY_BLE_PROXIMITY_ENABLED = "ble_proximity_enabled"
+
+        /** Process-wide lock for the proximity counter read-modify-write. */
+        val COUNTER_LOCK = Any()
     }
 }

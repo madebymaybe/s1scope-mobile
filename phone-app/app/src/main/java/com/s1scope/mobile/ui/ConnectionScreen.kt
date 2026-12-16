@@ -1,5 +1,8 @@
 package com.s1scope.mobile.ui
 
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,13 +27,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,6 +46,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.ble.BlePermissions
+import com.s1scope.mobile.ble.BleProximityAdvertisingState
+import com.s1scope.mobile.ble.BleUnlockProgress
 import com.s1scope.mobile.data.discovery.DiscoveredScooter
 
 @Composable
@@ -239,6 +250,10 @@ fun ConnectionScreen(
                 }
             }
 
+            Spacer(Modifier.height(16.dp))
+
+            BleUnlockSection(viewModel)
+
             Spacer(Modifier.height(8.dp))
 
             Row(
@@ -250,10 +265,242 @@ fun ConnectionScreen(
             }
 
             Text(
-                "The app only reads telemetry from the scooter. Connection settings are stored on this phone.",
+                "Connection settings are stored on this phone. BLE unlock is experimental " +
+                    "and log-only on the scooter for now (see above).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+/**
+ * Experimental BLE unlock: shared-secret connection unlock plus the
+ * proximity advertising toggle. Runtime Bluetooth permissions are requested
+ * at the moment of use (unlock tap / toggle on) with the rationale shown in
+ * this section; a denial surfaces an honest message and changes nothing.
+ * The scooter side must have the matching toggle on and the same secret —
+ * and until CAN actuation is wired it only authenticates and logs requests,
+ * so a "successful" attempt never means the vehicle unlocked.
+ */
+@Composable
+private fun BleUnlockSection(viewModel: AppViewModel) {
+    val context = LocalContext.current
+    var pendingForProximity by remember { mutableStateOf<Boolean?>(null) }
+
+    fun runGranted(forProximity: Boolean) {
+        if (forProximity) viewModel.setBleProximityAdvertising(true)
+        else viewModel.unlockViaBle()
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        val forProximity = pendingForProximity
+        pendingForProximity = null
+        if (forProximity == null) return@rememberLauncherForActivityResult
+        val required = if (forProximity) {
+            BlePermissions.requiredForAdvertise(Build.VERSION.SDK_INT)
+        } else {
+            BlePermissions.requiredForUnlock(Build.VERSION.SDK_INT)
+        }
+        if (BlePermissions.missing(context, required).isEmpty()) {
+            runGranted(forProximity)
+        } else {
+            viewModel.onBlePermissionsDenied(forProximity)
+        }
+    }
+
+    fun requestPermissionsThenRun(forProximity: Boolean) {
+        val required = if (forProximity) {
+            BlePermissions.requiredForAdvertise(Build.VERSION.SDK_INT)
+        } else {
+            BlePermissions.requiredForUnlock(Build.VERSION.SDK_INT)
+        }
+        val missing = BlePermissions.missing(context, required)
+        if (missing.isEmpty()) {
+            runGranted(forProximity)
+        } else {
+            pendingForProximity = forProximity
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    val progress = viewModel.bleUnlockProgress
+    val unlockBusy = progress is BleUnlockProgress.Scanning ||
+        progress is BleUnlockProgress.Connecting ||
+        progress is BleUnlockProgress.Authenticating
+    val proximityState by viewModel.bleProximityStatus.collectAsState()
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                "BLE unlock (experimental)",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "The matching toggles and the same BLE secret must be set on the scooter. " +
+                    "Vehicle actuation is log-only until CAN unlock is wired: a successful " +
+                    "request is authenticated and logged by the scooter, but the vehicle is " +
+                    "not unlocked.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "Bluetooth permission (and Location on Android 11 and older, for BLE " +
+                    "scanning) is asked for only when you tap Unlock or turn on proximity " +
+                    "advertising.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            OutlinedTextField(
+                value = viewModel.bleSecretInput,
+                onValueChange = viewModel::onBleSecretInputChange,
+                label = { Text("BLE secret (64 hex chars)") },
+                placeholder = { Text("Same secret as on the scooter") },
+                singleLine = true,
+                isError = viewModel.bleSecretError != null,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                supportingText = {
+                    val error = viewModel.bleSecretError
+                    when {
+                        error != null -> Text(error)
+                        viewModel.bleSecretSaved && viewModel.bleSecretInput.isEmpty() ->
+                            Text("•••••• saved")
+                        viewModel.bleSecretMessage != null ->
+                            Text(viewModel.bleSecretMessage.orEmpty())
+                        else -> Text(
+                            "32 bytes as 64 hex characters. Turning the secret over on the " +
+                                "scooter means this phone must be updated with the new value.",
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = viewModel::saveBleSecret,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Save secret")
+                }
+                TextButton(
+                    onClick = viewModel::clearBleSecret,
+                    enabled = viewModel.bleSecretSaved || viewModel.bleSecretInput.isNotEmpty(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Clear secret")
+                }
+            }
+
+            Button(
+                onClick = { requestPermissionsThenRun(forProximity = false) },
+                enabled = viewModel.bleSecretSaved && !unlockBusy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (unlockBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    when (progress) {
+                        BleUnlockProgress.Scanning -> "Searching over BLE…"
+                        BleUnlockProgress.Connecting -> "Connecting…"
+                        BleUnlockProgress.Authenticating -> "Authenticating…"
+                        else -> "Unlock via BLE"
+                    },
+                )
+            }
+            when (progress) {
+                is BleUnlockProgress.Done -> Text(
+                    progress.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                is BleUnlockProgress.Failed -> Text(
+                    progress.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                BleUnlockProgress.Idle -> if (!viewModel.bleSecretSaved) {
+                    Text(
+                        "Save the scooter's BLE secret to enable unlock.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                else -> Unit
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Switch(
+                    checked = viewModel.bleProximityEnabled,
+                    onCheckedChange = { enabled ->
+                        if (enabled) {
+                            requestPermissionsThenRun(forProximity = true)
+                        } else {
+                            viewModel.setBleProximityAdvertising(false)
+                        }
+                    },
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Advertise for proximity unlock",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    val proximityError = viewModel.bleProximityError
+                    when {
+                        proximityError != null -> Text(
+                            proximityError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        proximityState is BleProximityAdvertisingState.Advertising -> Text(
+                            "Advertising now.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        proximityState is BleProximityAdvertisingState.Failed -> Text(
+                            (proximityState as BleProximityAdvertisingState.Failed).message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        proximityState is BleProximityAdvertisingState.Stopped -> Text(
+                            if (viewModel.bleProximityEnabled) {
+                                "Not advertising. Turn the toggle off and on to restart it."
+                            } else {
+                                "Not advertising."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        viewModel.bleProximityEnabled -> Text(
+                            "Not advertising. Turn the toggle off and on to restart it.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> Text(
+                            "Off.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
     }
 }
