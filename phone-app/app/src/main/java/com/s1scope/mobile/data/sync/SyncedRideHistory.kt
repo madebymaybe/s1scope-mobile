@@ -104,16 +104,29 @@ data class SyncedSegmentationConfig(
 /**
  * One ride-like group of contiguous synced records.
  *
- * [stats] is computed by the same [RideSummaryAccumulator] the local ride
- * detail uses, over every record in the group. [previewSamples] is capped by
+ * A group is a *ride*: it runs by sequence from its first moving sample
+ * (speed at least [SyncedSegmentationConfig.movingSpeedKmh]) through its last
+ * moving sample, and [stats] is computed by the same
+ * [RideSummaryAccumulator] the local ride detail uses, over exactly those
+ * trimmed records. Parked records before the first moving sample or after
+ * the last one are not part of the group at all; a short stop in between
+ * kept only because motion resumed within the idle window is. Duration is
+ * therefore the span of usable timestamps in the trimmed group (for a fully
+ * timed ride, first-moving to last-moving), distance comes from the odometer
+ * inside the group only, and the battery delta is first-to-last valid
+ * reading inside the group. [previewSamples] is capped by
  * [SyncedSegmentationConfig.maxPreviewSamples] so a long group does not keep
  * its whole stream in memory.
  *
  * [startedAt]/[endedAt] are the earliest/latest *usable* wall timestamps
- * ([SyncedTimestamps]); both are null when no record of the group had one, and
- * the UI then says the time was not recorded instead of showing 1970.
- * [untimedSampleCount] is how many records were kept despite an unusable
- * timestamp, so the summary can be honest about what it could not time.
+ * ([SyncedTimestamps]) among the trimmed records; both are null when no
+ * record of the group had one, and the UI then says the time was not recorded
+ * instead of showing 1970. An untimed first/last moving sample still starts
+ * or ends the group by sequence but contributes no timestamp, as before.
+ * [untimedSampleCount] is how many trimmed records were kept despite an
+ * unusable timestamp, so the summary can be honest about what it could not
+ * time. Groups with no moving sample are never created, so
+ * [movingSampleCount] is always at least one.
  */
 data class SyncedRideGroup(
     val index: Int,
@@ -135,35 +148,72 @@ data class SyncedRideGroup(
 /** Everything a finished segmentation produced. */
 data class SyncedSegments(
     val groups: List<SyncedRideGroup> = emptyList(),
-    /** Gaps at or after the last record; there is no group to attach them to. */
+    /**
+     * Gaps no following ride group could take: at/after the last record, or
+     * crossed before dropped idle records with no later motion.
+     */
     val trailingGaps: List<SyncGap> = emptyList(),
 )
 
 /**
- * Splits the relay stream of one scooter into ride-like groups.
+ * Splits the relay stream of one scooter into motion-trimmed ride groups.
  *
- * The stream is offered in ascending sequence order (the ledger's order). A new
- * group starts before a record when any of these hold:
+ * The stream is offered in ascending sequence order (the ledger's order) and
+ * is mostly parked records, so segmentation is motion-centric, mirroring the
+ * local recorder which only starts a ride when the scooter actually moves:
  *
- * - an advisory relay [SyncGap] lies between the previous and this sequence
- *   (the gap is shown as a marker on the new group),
- * - the sequence is not contiguous (`prev + 1`), even without a gap notice,
- * - the wall-clock distance from the previous usable timestamp is longer than
+ * - While *seeking* motion, non-moving records are dropped. A group starts
+ *   at the first moving sample (speed at least
+ *   [SyncedSegmentationConfig.movingSpeedKmh]) after an idle period, never at
+ *   the parked records preceding it, so hours of parked samples cannot
+ *   become a ride's preamble, battery start or odometer start.
+ * - While *in a ride*, non-moving records after the last moving sample are
+ *   held as a pending tail instead of being committed. If motion resumes
+ *   before [SyncedSegmentationConfig.idleTimeoutMs] has elapsed since the
+ *   last timed moving sample, the tail was a genuine short stop and is
+ *   committed as interior samples of the same ride. Otherwise the ride ended
+ *   at its last moving sample: the tail (and, at end of stream, any tail
+ *   still pending) is discarded, so trailing parked records never extend
+ *   duration, distance or battery delta. This means a synced ride's duration
+ *   is first-moving to last-moving over usable timestamps, which may differ
+ *   from a local ride's by at most the local recorder's stopped tail; the
+ *   idle window itself is the same.
+ *
+ * A boundary split is still forced, as before, by any of:
+ *
+ * - an advisory relay [SyncGap] between the previous and this sequence
+ *   (the gap is shown as a marker on the next group),
+ * - a non-contiguous sequence (`prev + 1`), even without a gap notice,
+ * - a wall-clock step from the previous usable timestamp longer than
  *   [SyncedSegmentationConfig.idleTimeoutMs] in either direction (a gap, or a
  *   clock that was set/corrected mid-stream: a backwards jump must not turn
  *   into a multi-year span),
- * - motion resumes after at least [SyncedSegmentationConfig.idleTimeoutMs]
- *   without motion. This mirrors the local recorder: a ride lives while the
- *   scooter moves and ends after the same idle window.
+ * - motion resuming at/after the idle window since the last timed moving
+ *   sample, or a timed record reaching that window without motion, which
+ *   ends the previous ride at its last moving sample.
  *
- * Only timestamps accepted by [SyncedTimestamps] take part in the time rules
- * and in [SyncedRideGroup.startedAt]/[SyncedRideGroup.endedAt]: a record with an
- * unset clock still counts as a sample but can neither open an idle split nor
- * stretch a duration. Sequence holes are independent of the clock, so they
- * always split.
+ * Boundaries are tracked against the previous *offered* record, dropped or
+ * not, so a boundary that lands on an idle record ends the current ride,
+ * remembers any relay gap for the next group, and the next group starts at
+ * the next moving sample after it — not at the idle records in between.
  *
- * Memory is bounded: only the current group's accumulator and a capped sample
- * preview are retained, never the whole backlog.
+ * Only timestamps accepted by [SyncedTimestamps] take part in the time rules,
+ * expiry and duration/distance stats, and in
+ * [SyncedRideGroup.startedAt]/[SyncedRideGroup.endedAt]: an untimed record
+ * can neither create a time split nor prove the idle window elapsed. Speed
+ * is unaffected by the clock, though: an untimed moving sample still starts
+ * or continues a ride and an untimed non-moving sample is a pending tail
+ * (committed only if motion resumes without a known expiry or boundary in
+ * between), exactly as untimed samples still counted towards
+ * battery/voltage/max-speed before. Sequence holes are independent of the
+ * clock, so they always split.
+ *
+ * Memory is bounded: only the current group's accumulator, a capped sample
+ * preview and a capped pending tail (`MAX_PENDING_TAIL_SAMPLES`; only the
+ * newest pending samples are kept if an untimed or abnormally dense stream
+ * exceeds it, the oldest are discarded) are retained, never the whole
+ * backlog. For a normally timed stream the pending tail is also bounded in
+ * time by the idle window itself.
  */
 class SyncedRideSegmenter(
     private val config: SyncedSegmentationConfig = SyncedSegmentationConfig(),
@@ -184,37 +234,84 @@ class SyncedRideSegmenter(
     private var sampleCount = 0
     private var movingCount = 0
     private var untimedCount = 0
-    private var lastTimedAt: Long? = null
     private var lastMovingAt: Long? = null
+
+    /**
+     * Previous *offered* record, kept whether it was committed to a ride or
+     * dropped as parked. Boundary detection (sequence holes, relay gaps,
+     * clock steps) is against this, so a boundary landing on a dropped idle
+     * record is still honoured by the next moving one.
+     */
+    private var prevSequence: Long? = null
+
+    /** Last usable timestamp offered, in sequence order; untimed records never move it. */
+    private var lastTimedSeenAt: Long? = null
+
+    /**
+     * Non-moving records after the last moving sample of the open ride.
+     * Committed only if motion resumes before the ride expires or a boundary
+     * intervenes; otherwise discarded by [flush], trimming the ride to its
+     * last moving sample.
+     */
+    private val pendingTail = ArrayDeque<SyncedSample>()
 
     /** Feeds one record; records out of sequence order are the caller's bug. */
     fun offer(sample: SyncedSample) {
+        val at = timedAt(sample)
+        val moving = isMoving(sample)
+        val crossed = crossedGaps(sample.sequence)
+        val sequenceHole = prevSequence?.let { sample.sequence > it + 1 } == true
+        // A record without a usable clock cannot say how long the stream
+        // was idle, so it neither creates nor hides a time split. The next
+        // timed record compares against the last timed one offered.
+        val timeGap = if (at != null && lastTimedSeenAt != null) at - lastTimedSeenAt!! else null
+        // Either direction: a forward gap is an idle period, a backwards
+        // one is a clock correction (the span would otherwise be huge).
+        val clockJump = timeGap != null &&
+            (timeGap > config.idleTimeoutMs || timeGap < -config.idleTimeoutMs)
+        val boundary = crossed.isNotEmpty() || sequenceHole || clockJump
+        // Expiry needs both a usable clock and a timed moving sample to
+        // measure from; either missing means "not known to have expired".
+        val expired = at != null &&
+            lastMovingAt?.let { at - it >= config.idleTimeoutMs } == true
+
         if (accumulator == null) {
-            collectGapsBefore(sample.sequence)
-        } else {
-            val crossed = crossedGaps(sample.sequence)
-            val at = timedAt(sample)
-            // A record without a usable clock cannot say how long the stream
-            // was idle, so it neither creates nor hides a time split. The next
-            // timed record compares against the last timed one.
-            val timeGap = if (at != null && lastTimedAt != null) at - lastTimedAt!! else null
-            // Either direction: a forward gap is an idle period, a backwards
-            // one is a clock correction (the span would otherwise be huge).
-            val clockJump = timeGap != null &&
-                (timeGap > config.idleTimeoutMs || timeGap < -config.idleTimeoutMs)
-            val motionRestart = at != null && isMoving(sample) &&
-                lastMovingAt?.let { at - it >= config.idleTimeoutMs } == true
-            val sequenceHole = sample.sequence > lastSequence + 1
-            if (crossed.isNotEmpty() ||
-                sequenceHole ||
-                clockJump ||
-                motionRestart
-            ) {
+            // Seeking motion: parked records are dropped, never a ride.
+            pendingGaps += crossed
+            if (moving) start(sample)
+        } else if (boundary) {
+            // End the open ride at its last moving sample. If this record
+            // is idle it is dropped too, and the split only takes effect at
+            // the next moving record; crossed gaps are remembered for it.
+            flush()
+            pendingGaps += crossed
+            if (moving) start(sample)
+        } else if (moving) {
+            if (expired) {
+                // Motion after the idle window: previous ride ended at its
+                // last moving sample (pending tail discarded by flush).
                 flush()
-                pendingGaps += crossed
+                start(sample)
+            } else {
+                // Motion within the window: the pending tail was a short
+                // stop, so it becomes interior samples of this ride.
+                commitPendingTail()
+                append(sample)
+            }
+        } else if (expired) {
+            // A timed record at/after the idle window with no motion: the
+            // ride ended at its last moving sample. This record and the
+            // pending tail are trailing parked records and are dropped.
+            flush()
+        } else {
+            pendingTail.addLast(sample)
+            while (pendingTail.size > MAX_PENDING_TAIL_SAMPLES) {
+                pendingTail.removeFirst()
             }
         }
-        if (accumulator == null) start(sample) else append(sample)
+
+        prevSequence = sample.sequence
+        if (at != null) lastTimedSeenAt = at
     }
 
     fun finish(): SyncedSegments {
@@ -230,6 +327,7 @@ class SyncedRideSegmenter(
     private fun start(sample: SyncedSample) {
         accumulator = RideSummaryAccumulator(packCapacityWh)
         preview = mutableListOf()
+        pendingTail.clear()
         firstSequence = sample.sequence
         lastSequence = sample.sequence
         startedAt = null
@@ -237,9 +335,15 @@ class SyncedRideSegmenter(
         sampleCount = 0
         movingCount = 0
         untimedCount = 0
-        lastTimedAt = null
         lastMovingAt = null
         append(sample)
+    }
+
+    /** Commits held non-moving records, in order, as interior ride samples. */
+    private fun commitPendingTail() {
+        while (pendingTail.isNotEmpty()) {
+            append(pendingTail.removeFirst())
+        }
     }
 
     private fun append(sample: SyncedSample) {
@@ -260,7 +364,6 @@ class SyncedRideSegmenter(
         } else {
             startedAt = minOf(startedAt ?: at, at)
             endedAt = maxOf(endedAt ?: at, at)
-            lastTimedAt = maxOf(lastTimedAt ?: at, at)
             if (isMoving(sample)) lastMovingAt = maxOf(lastMovingAt ?: at, at)
         }
         if (isMoving(sample)) movingCount++
@@ -268,42 +371,50 @@ class SyncedRideSegmenter(
     }
 
     private fun flush() {
+        // A pending tail is trailing idle after the last moving sample:
+        // discarding it is what trims the ride to first..last moving.
+        pendingTail.clear()
         val target = accumulator ?: return
-        groups += SyncedRideGroup(
-            index = groups.size,
-            firstSequence = firstSequence,
-            lastSequence = lastSequence,
-            startedAt = startedAt,
-            endedAt = endedAt,
-            sampleCount = sampleCount,
-            movingSampleCount = movingCount,
-            stats = target.result(),
-            previewSamples = preview.toList(),
-            previewTruncated = sampleCount > preview.size,
-            precedingGaps = pendingGaps.toList(),
-            untimedSampleCount = untimedCount,
-        )
-        pendingGaps.clear()
+        if (movingCount > 0) {
+            groups += SyncedRideGroup(
+                index = groups.size,
+                firstSequence = firstSequence,
+                lastSequence = lastSequence,
+                startedAt = startedAt,
+                endedAt = endedAt,
+                sampleCount = sampleCount,
+                movingSampleCount = movingCount,
+                stats = target.result(),
+                previewSamples = preview.toList(),
+                previewTruncated = sampleCount > preview.size,
+                precedingGaps = pendingGaps.toList(),
+                untimedSampleCount = untimedCount,
+            )
+            pendingGaps.clear()
+        }
+        // movingCount == 0 cannot happen (a group only starts on a moving
+        // sample); if it ever did, pendingGaps are kept for the next group
+        // and no no-motion group is presented as a ride.
         accumulator = null
         preview = mutableListOf()
+        lastMovingAt = null
     }
 
-    /** Gaps that start before [sequence] and have not been attached yet. */
-    private fun collectGapsBefore(sequence: Long) {
-        gaps.forEachIndexed { index, gap ->
-            if (index !in consumedGaps && gap.firstSequence <= sequence) {
-                consumedGaps += index
-                pendingGaps += gap
-            }
-        }
-    }
-
-    /** Gaps strictly between the previous sequence and [sequence]. */
+    /**
+     * Gaps crossed reaching [sequence]. For the very first record offered,
+     * gaps starting at or before it are leading and crossed immediately;
+     * afterwards a gap is crossed when it lies strictly between the previous
+     * offered sequence (committed or dropped) and this one.
+     */
     private fun crossedGaps(sequence: Long): List<SyncGap> =
         gaps.mapIndexedNotNull { index, gap ->
+            val previous = prevSequence
             val crossed = index !in consumedGaps &&
-                gap.lastSequence > lastSequence &&
-                gap.firstSequence < sequence
+                if (previous == null) {
+                    gap.firstSequence <= sequence
+                } else {
+                    gap.lastSequence > previous && gap.firstSequence < sequence
+                }
             if (crossed) {
                 consumedGaps += index
                 gap
@@ -318,6 +429,17 @@ class SyncedRideSegmenter(
     /** The record's wall clock when it is usable, else null (see [SyncedTimestamps]). */
     private fun timedAt(sample: SyncedSample): Long? =
         sample.recordedAt.takeIf { SyncedTimestamps.isPlausible(it, config.nowMs) }
+
+    companion object {
+        /**
+         * Bound on held trailing-idle samples. A timed tail expires with the
+         * idle window long before this in a normally sampled stream; the cap
+         * only bites for untimed or abnormally dense streams, where the
+         * oldest held samples (never the moving ones, which are committed
+         * immediately) are discarded to keep memory bounded.
+         */
+        const val MAX_PENDING_TAIL_SAMPLES = 512
+    }
 }
 
 /**

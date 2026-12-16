@@ -223,8 +223,281 @@ class SyncedRideHistoryTest {
         val result = segment(samples)
 
         assertEquals(2, result.groups.size)
-        assertEquals(0.0, result.groups[0].previewSamples.last().speedKmh!!, 0.0)
+        // Trimmed: the parked samples after the only moving sample are a
+        // trailing tail, not part of the first ride, so it ends at seq 1.
+        assertEquals(1, result.groups[0].sampleCount)
+        assertEquals(listOf(1L), result.groups[0].previewSamples.map { it.sequence })
+        assertEquals(at(0), result.groups[0].endedAt)
+        assertEquals(0L, result.groups[0].stats.durationMs)
         assertEquals(10.0, result.groups[1].stats.maxSpeedKmh!!, 0.0)
+        assertEquals(at(idle + 30_000), result.groups[1].startedAt)
+    }
+
+    // --- motion trimming: parked records around a ride -------------------
+    // Regression for the reported bug: the stream is continuous parked
+    // records every ~5 s, and the old segmenter started a group at the
+    // first record after a split even when idle, so one group swallowed
+    // hours of parked records (and a whole second ride) around the real
+    // moving cluster.
+
+    @Test
+    fun `hours of parked records around a moving cluster trim to first and last motion`() {
+        val samples = buildList {
+            var sequence = 1L
+            var offset = 0L
+            repeat(720) { // one hour parked, every 5 s
+                add(sample(sequence++, at(offset), speed = 0.0, battery = 90.0, odometer = 100.0))
+                offset += 5_000
+            }
+            val clusterStart = offset // 3_600_000, first moving sample (seq 721)
+            add(sample(sequence++, at(clusterStart), speed = 10.0, battery = 53.0, odometer = 100.0))
+            add(sample(sequence++, at(clusterStart + 60_000), speed = 20.0, battery = 53.0, odometer = 100.2))
+            add(sample(sequence++, at(clusterStart + 120_000), speed = 15.0, battery = 53.0, odometer = 100.5))
+            offset = clusterStart + 125_000
+            repeat(720) { // one hour parked again, battery now falling to 40
+                add(sample(sequence++, at(offset), speed = 0.0, battery = 40.0, odometer = 100.5))
+                offset += 5_000
+            }
+        }
+
+        val result = segment(samples, packCapacityWh = 2_000.0)
+
+        assertEquals(1, result.groups.size)
+        val group = result.groups.single()
+        assertEquals(721L, group.firstSequence)
+        assertEquals(723L, group.lastSequence)
+        assertEquals(at(3_600_000), group.startedAt)
+        assertEquals(at(3_720_000), group.endedAt)
+        assertEquals(3, group.sampleCount)
+        assertEquals(3, group.movingSampleCount)
+        assertEquals(listOf(721L, 722L, 723L), group.previewSamples.map { it.sequence })
+        // Stats span the cluster only: 2 min, 0.5 km, 15 km/h average.
+        assertEquals(120_000L, group.stats.durationMs)
+        assertEquals(0.5, group.stats.distanceKm, 1e-9)
+        assertEquals(15.0, group.stats.averageSpeedKmh!!, 1e-9)
+        // Battery unchanged during the short ride: no spurious efficiency
+        // from the 90% preamble or the 40% parked tail.
+        assertEquals(53.0, group.stats.batteryStartPercent!!, 0.0)
+        assertEquals(53.0, group.stats.batteryEndPercent!!, 0.0)
+        assertEquals(0.0, group.stats.batteryDeltaPercent!!, 0.0)
+        assertNull(group.stats.percentPerKm)
+        assertNull(group.stats.whPerKm)
+        assertEquals(EfficiencyHint.BATTERY_UNCHANGED, group.stats.efficiencyHint())
+    }
+
+    @Test
+    fun `two moving clusters separated by hours of parked records are two rides`() {
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 10.0, battery = 90.0, odometer = 100.0),
+                sample(2, at(60_000), speed = 10.0, battery = 88.0, odometer = 100.1),
+                // Parked tail: buffered, then expires at seq 4 (120 s after
+                // the last moving sample) and is discarded.
+                sample(3, at(90_000), speed = 0.0, battery = 88.0, odometer = 100.1),
+                sample(4, at(180_000), speed = 0.0, battery = 87.0, odometer = 100.1),
+                sample(5, at(3_600_000), speed = 0.0, battery = 60.0, odometer = 100.1),
+                sample(6, at(3_660_000), speed = 20.0, battery = 50.0, odometer = 200.0),
+                sample(7, at(3_720_000), speed = 20.0, battery = 49.0, odometer = 200.4),
+                sample(8, at(3_750_000), speed = 0.0, battery = 10.0, odometer = 200.4),
+            ),
+        )
+
+        assertEquals(2, result.groups.size)
+        val first = result.groups[0]
+        assertEquals(1L, first.firstSequence)
+        assertEquals(2L, first.lastSequence)
+        assertEquals(at(0), first.startedAt)
+        assertEquals(at(60_000), first.endedAt)
+        assertEquals(60_000L, first.stats.durationMs)
+        assertEquals(0.1, first.stats.distanceKm, 1e-9)
+        assertEquals(90.0, first.stats.batteryStartPercent!!, 0.0)
+        assertEquals(88.0, first.stats.batteryEndPercent!!, 0.0)
+        assertEquals(2, first.sampleCount)
+
+        val second = result.groups[1]
+        assertEquals(6L, second.firstSequence)
+        assertEquals(7L, second.lastSequence)
+        assertEquals(at(3_660_000), second.startedAt)
+        assertEquals(at(3_720_000), second.endedAt)
+        assertEquals(60_000L, second.stats.durationMs)
+        assertEquals(0.4, second.stats.distanceKm, 1e-9)
+        assertEquals(24.0, second.stats.averageSpeedKmh!!, 1e-9)
+        assertEquals(50.0, second.stats.batteryStartPercent!!, 0.0)
+        assertEquals(49.0, second.stats.batteryEndPercent!!, 0.0)
+        assertEquals(listOf(6L, 7L), second.previewSamples.map { it.sequence })
+    }
+
+    @Test
+    fun `a short stop inside a ride is kept when motion resumes within the idle window`() {
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 10.0, battery = 90.0, odometer = 100.0),
+                sample(2, at(30_000), speed = 0.0, battery = 89.0, odometer = 100.0),
+                sample(3, at(60_000), speed = 12.0, battery = 88.0, odometer = 100.1),
+                // Trailing stop still pending at end of stream: trimmed away.
+                sample(4, at(90_000), speed = 0.0, battery = 87.0, odometer = 100.1),
+            ),
+        )
+
+        val group = result.groups.single()
+        assertEquals(3, group.sampleCount)
+        assertEquals(listOf(1L, 2L, 3L), group.previewSamples.map { it.sequence })
+        assertEquals(at(60_000), group.endedAt)
+        assertEquals(60_000L, group.stats.durationMs)
+        assertEquals(0.1, group.stats.distanceKm, 1e-9)
+        assertEquals(90.0, group.stats.batteryStartPercent!!, 0.0)
+        assertEquals(88.0, group.stats.batteryEndPercent!!, 0.0)
+    }
+
+    @Test
+    fun `a backwards clock jump followed by idle records starts the next ride at motion`() {
+        val result = segment(
+            listOf(
+                sample(1, at(600_000), speed = 10.0, battery = 90.0, odometer = 100.0),
+                sample(2, at(660_000), speed = 10.0, battery = 89.0, odometer = 100.1),
+                // Clock corrected backwards; this idle record ends ride 1
+                // and is not the start of ride 2.
+                sample(3, at(0), speed = 0.0, battery = 88.0, odometer = 100.1),
+                sample(4, at(60_000), speed = 0.0, battery = 88.0, odometer = 100.1),
+                sample(5, at(120_000), speed = 10.0, battery = 80.0, odometer = 200.0),
+                sample(6, at(180_000), speed = 10.0, battery = 79.0, odometer = 200.2),
+            ),
+        )
+
+        assertEquals(2, result.groups.size)
+        assertEquals(2L, result.groups[0].lastSequence)
+        assertEquals(at(660_000), result.groups[0].endedAt)
+        assertEquals(60_000L, result.groups[0].stats.durationMs)
+        val second = result.groups[1]
+        assertEquals(5L, second.firstSequence)
+        assertEquals(at(120_000), second.startedAt)
+        assertEquals(2, second.sampleCount)
+        assertEquals(60_000L, second.stats.durationMs)
+        assertEquals(0.2, second.stats.distanceKm, 1e-9)
+        assertEquals(80.0, second.stats.batteryStartPercent!!, 0.0)
+        assertEquals(79.0, second.stats.batteryEndPercent!!, 0.0)
+    }
+
+    @Test
+    fun `a forward clock jump followed by idle records starts the next ride at motion`() {
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 10.0, battery = 90.0, odometer = 100.0),
+                sample(2, at(60_000), speed = 10.0, battery = 89.0, odometer = 100.1),
+                sample(3, at(3_600_000), speed = 0.0, battery = 88.0, odometer = 100.1),
+                sample(4, at(3_660_000), speed = 0.0, battery = 88.0, odometer = 100.1),
+                sample(5, at(3_720_000), speed = 10.0, battery = 70.0, odometer = 300.0),
+                sample(6, at(3_780_000), speed = 10.0, battery = 69.0, odometer = 300.3),
+            ),
+        )
+
+        assertEquals(2, result.groups.size)
+        assertEquals(5L, result.groups[1].firstSequence)
+        assertEquals(at(3_720_000), result.groups[1].startedAt)
+        assertEquals(60_000L, result.groups[1].stats.durationMs)
+        assertEquals(0.3, result.groups[1].stats.distanceKm, 1e-9)
+    }
+
+    @Test
+    fun `a sequence hole followed by idle records starts the next ride at motion`() {
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 10.0, battery = 90.0),
+                sample(2, at(30_000), speed = 10.0, battery = 89.0),
+                // Sequences 3-4 never arrived; seq 5 is idle, so it is
+                // dropped and ride 2 starts at seq 7, not seq 5.
+                sample(5, at(60_000), speed = 0.0, battery = 88.0),
+                sample(6, at(90_000), speed = 0.0, battery = 88.0),
+                sample(7, at(120_000), speed = 10.0, battery = 80.0, odometer = 200.0),
+                sample(8, at(180_000), speed = 10.0, battery = 79.0, odometer = 200.2),
+            ),
+        )
+
+        assertEquals(2, result.groups.size)
+        assertEquals(listOf(1L, 2L), result.groups[0].previewSamples.map { it.sequence })
+        assertEquals(30_000L, result.groups[0].stats.durationMs)
+        assertEquals(7L, result.groups[1].firstSequence)
+        assertEquals(at(120_000), result.groups[1].startedAt)
+        assertEquals(2, result.groups[1].sampleCount)
+        assertTrue(result.groups[1].precedingGaps.isEmpty())
+        assertEquals(0.2, result.groups[1].stats.distanceKm, 1e-9)
+    }
+
+    @Test
+    fun `a relay gap followed by idle records marks the ride starting at next motion`() {
+        val relayGap = gap(3, 4)
+        val result = segment(
+            samples = listOf(
+                sample(1, at(0), speed = 10.0),
+                sample(2, at(30_000), speed = 10.0),
+                sample(5, at(60_000), speed = 0.0),
+                sample(6, at(90_000), speed = 0.0),
+                sample(7, at(120_000), speed = 10.0, battery = 80.0, odometer = 200.0),
+                sample(8, at(180_000), speed = 10.0, battery = 79.0, odometer = 200.2),
+            ),
+            gaps = listOf(relayGap),
+        )
+
+        assertEquals(2, result.groups.size)
+        assertEquals(7L, result.groups[1].firstSequence)
+        assertEquals(at(120_000), result.groups[1].startedAt)
+        assertEquals(listOf(relayGap), result.groups[1].precedingGaps)
+        assertTrue(result.trailingGaps.isEmpty())
+    }
+
+    @Test
+    fun `an all idle stream yields no ride groups`() {
+        val result = segment(
+            listOf(
+                sample(1, at(0), speed = 0.0, battery = 90.0, odometer = 100.0),
+                // Below the moving-speed threshold, and unknown speed:
+                // neither is motion.
+                sample(2, at(5_000), speed = 0.5, battery = 89.0, odometer = 100.0),
+                sample(3, at(10_000), speed = null, battery = 88.0, odometer = 100.0),
+                sample(4, at(3_600_000), speed = 0.0, battery = 50.0, odometer = 100.0),
+            ),
+        )
+
+        assertTrue(result.groups.isEmpty())
+        assertTrue(result.trailingGaps.isEmpty())
+    }
+
+    @Test
+    fun `untimed records do not break motion trimming`() {
+        val result = segment(
+            listOf(
+                // Untimed parked preamble: dropped, never a ride start.
+                sample(1, 0, speed = 0.0, battery = 99.0, odometer = 999.0),
+                // Untimed moving sample still starts the ride.
+                sample(2, 0, speed = 15.0, battery = 80.0, odometer = 100.0),
+                sample(3, at(0), speed = 15.0, battery = 79.0, odometer = 100.0),
+                // Untimed idle: held, then committed as interior when
+                // motion resumes.
+                sample(4, 0, speed = 0.0, battery = 78.0, odometer = 100.1),
+                sample(5, at(60_000), speed = 15.0, battery = 77.0, odometer = 100.2),
+                // Untimed idle tail: held, then discarded when the timed
+                // record at seq 7 proves the idle window elapsed.
+                sample(6, 0, speed = 0.0, battery = 10.0, odometer = 100.9),
+                sample(7, at(180_000), speed = 0.0, battery = 5.0, odometer = 100.9),
+            ),
+        )
+
+        val group = result.groups.single()
+        assertEquals(2L, group.firstSequence)
+        assertEquals(5L, group.lastSequence)
+        assertEquals(at(0), group.startedAt)
+        assertEquals(at(60_000), group.endedAt)
+        assertEquals(listOf(2L, 3L, 4L, 5L), group.previewSamples.map { it.sequence })
+        assertEquals(4, group.sampleCount)
+        assertEquals(3, group.movingSampleCount)
+        // Only the two committed untimed samples count; the dropped and
+        // discarded untimed records above do not.
+        assertEquals(2, group.untimedSampleCount)
+        assertEquals(60_000L, group.stats.durationMs)
+        assertEquals(0.2, group.stats.distanceKm, 1e-9)
+        assertEquals(12.0, group.stats.averageSpeedKmh!!, 1e-9)
+        assertEquals(80.0, group.stats.batteryStartPercent!!, 0.0)
+        assertEquals(77.0, group.stats.batteryEndPercent!!, 0.0)
     }
 
     @Test

@@ -81,7 +81,12 @@ fun SyncedDetailScreen(viewModel: AppViewModel, onBack: () -> Unit) {
             if (!viewModel.syncedDetailLoading && groups.isEmpty()) {
                 item {
                     Text(
-                        "No synced records to show for this scooter.",
+                        if (viewModel.syncedDetailLoadedRecords > 0) {
+                            "No rides in these synced records: none of them show motion. " +
+                                "Parked records on their own are not shown as rides."
+                        } else {
+                            "No synced records to show for this scooter."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -167,7 +172,8 @@ private fun SyncedDetailHeader(viewModel: AppViewModel) {
                 } else {
                     "Grouped into ${viewModel.syncedGroups.size} rides by sequence continuity, " +
                         "the ${SyncedSegmentationConfig().idleTimeoutMs / 1000}s " +
-                        "idle window and relay gap notices."
+                        "idle window and relay gap notices. A ride runs from its first to " +
+                        "its last moving record; parked records before or after it are excluded."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
