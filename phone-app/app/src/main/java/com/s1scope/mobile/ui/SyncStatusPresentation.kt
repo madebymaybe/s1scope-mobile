@@ -1,5 +1,7 @@
 package com.s1scope.mobile.ui
 
+import com.s1scope.mobile.data.ScooterState
+import com.s1scope.mobile.data.sync.LiveTelemetryState
 import com.s1scope.mobile.data.sync.ReconnectReason
 import com.s1scope.mobile.data.sync.SyncPhase
 import com.s1scope.mobile.data.sync.SyncStatus
@@ -111,6 +113,110 @@ fun staleTransitionDelayMillis(
     val polledAt = lastPollAtMillis ?: return null
     val remaining = polledAt + graceMs - nowMillis
     return if (remaining < 0L) null else remaining + 1L
+}
+
+/** Where the telemetry values on the home screen came from. */
+enum class DisplayedTelemetrySource {
+    /** A fresh LAN poll — the live sample is seconds old on the local network. */
+    LAN_LIVE,
+
+    /**
+     * A fresh ephemeral live-stream sample (`LiveTelemetryState`) over the
+     * sync stream — the local scooter endpoint or the relay — shown because
+     * no fresh LAN poll exists. Display only; never recorded.
+     */
+    LIVE_STREAM,
+
+    /** The last LAN sample, kept on screen while away even though it is stale. */
+    LAN_LAST_KNOWN,
+
+    /** Nothing to show yet: no LAN sample and no fresh live-stream sample. */
+    NONE,
+}
+
+/**
+ * The state the home screen should render, with its source.
+ *
+ * [liveTelemetry] is non-null only when [source] is
+ * [DisplayedTelemetrySource.LIVE_STREAM], so the card can name the delivery
+ * transport and the receive time without re-deriving them.
+ */
+data class DisplayedTelemetry(
+    val state: ScooterState?,
+    val source: DisplayedTelemetrySource,
+    val liveTelemetry: LiveTelemetryState? = null,
+)
+
+/**
+ * Display precedence for the home screen, in order:
+ *
+ * 1. a **fresh LAN** sample (within the [LIVE_TELEMETRY_GRACE_MS] poll grace)
+ *    always wins — it is the most direct source and drives ride recording;
+ * 2. else a **fresh live-stream** sample ([LiveTelemetryState.isFreshAt],
+ *    the 15s window over receive time and, when sane, sending time) is
+ *    shown, location included;
+ * 3. else the **last-known LAN** sample, however old, exactly as the away
+ *    state has always shown it;
+ * 4. else nothing ([DisplayedTelemetrySource.NONE], the waiting card).
+ *
+ * Pure (no Compose, no clock reads) so the precedence matrix — LAN over
+ * live-stream, stale live-stream ignored — is unit-testable on the JVM.
+ * A live-stream sample that has aged past its window falls through to
+ * tier 3/4 here even though [RelaySyncClient.latestLiveState] still holds
+ * it until the next frame replaces it.
+ */
+fun selectDisplayedTelemetry(
+    lanState: ScooterState?,
+    lanLastPollAtMillis: Long?,
+    nowMillis: Long,
+    liveTelemetry: LiveTelemetryState?,
+    lastPollFailed: Boolean = false,
+): DisplayedTelemetry {
+    val lanFresh = hasFreshLiveSample(
+        hasScooterSample = lanState != null,
+        lastPollAtMillis = lanLastPollAtMillis,
+        nowMillis = nowMillis,
+        lastPollFailed = lastPollFailed,
+    )
+    if (lanFresh) {
+        return DisplayedTelemetry(lanState, DisplayedTelemetrySource.LAN_LIVE)
+    }
+    if (liveTelemetry != null && liveTelemetry.isFreshAt(nowMillis)) {
+        return DisplayedTelemetry(
+            state = liveTelemetry.state,
+            source = DisplayedTelemetrySource.LIVE_STREAM,
+            liveTelemetry = liveTelemetry,
+        )
+    }
+    return if (lanState != null) {
+        DisplayedTelemetry(lanState, DisplayedTelemetrySource.LAN_LAST_KNOWN)
+    } else {
+        DisplayedTelemetry(null, DisplayedTelemetrySource.NONE)
+    }
+}
+
+/**
+ * Milliseconds to wait from [nowMillis] until whichever freshness window
+ * expires first — the LAN grace window ([staleTransitionDelayMillis]) or a
+ * live-stream sample's [LiveTelemetryState.freshnessDeadlineMillis] — or
+ * null when no transition is pending. The UI sleeps for this long in a
+ * single `delay` (see [staleTransitionDelayMillis]) instead of ticking, so
+ * a live-stream sample dropping back to last-known values happens exactly
+ * once, at its deadline. Pure so the scheduling is unit-testable.
+ */
+fun nextFreshnessTransitionDelayMillis(
+    lastPollAtMillis: Long?,
+    liveTelemetry: LiveTelemetryState?,
+    nowMillis: Long,
+): Long? {
+    val candidates = listOfNotNull(
+        staleTransitionDelayMillis(lastPollAtMillis, nowMillis),
+        liveTelemetry?.let { sample ->
+            val remaining = sample.freshnessDeadlineMillis() - nowMillis
+            if (remaining < 0L) null else remaining + 1L
+        },
+    )
+    return candidates.minOrNull()
 }
 
 /**
@@ -238,6 +344,11 @@ data class TelemetryConnectionPresentation(
  * connectivity alone (relay sync reselecting the local scooter after a
  * network return, before any LAN poll has landed) must never read as live
  * streaming — it reads "Local sync connected · waiting for live data".
+ * With no fresh LAN sample but a fresh ephemeral live-stream sample
+ * ([hasFreshLiveStream], already judged by the caller against the 15s
+ * freshness window), the card reads "Away · relay live" (or "Connected ·
+ * live via local sync" when the sample arrived over the local scooter sync
+ * endpoint) — and never while the sample is stale.
  * When the LAN link is not live — the user is away from the scooter network,
  * typically on cellular — the card follows the relay sync state instead:
  * "Away · relay syncing" while the relay stream is authenticated,
@@ -267,6 +378,8 @@ fun telemetryConnectionPresentation(
     lastPollAtMillis: Long? = null,
     nowMillis: Long = 0L,
     presentedTransport: PresentedTransport? = null,
+    hasFreshLiveStream: Boolean = false,
+    liveStreamTransportKind: SyncTransportKind? = null,
 ): TelemetryConnectionPresentation {
     val freshLiveSample = hasFreshLiveSample(
         hasScooterSample = hasScooterSample,
@@ -307,6 +420,28 @@ fun telemetryConnectionPresentation(
             // sync transport's reconnect) may honestly read as streaming.
             TelemetryConnectionPresentation(
                 "Connected · streaming",
+                tone = TelemetryConnectionTone.SUCCESS,
+            )
+
+        hasFreshLiveStream && liveStreamTransportKind == SyncTransportKind.LOCAL_SCOOTER ->
+            // No fresh LAN poll, but the local sync stream just delivered a
+            // live sample: genuinely live values, named for their source.
+            TelemetryConnectionPresentation(
+                "Connected · live via local sync",
+                detail = "Showing live values via local sync.",
+                tone = TelemetryConnectionTone.SUCCESS,
+            )
+
+        hasFreshLiveStream ->
+            // Away from LAN polling with a fresh relay/live-stream sample:
+            // the one state that may claim remote live values, and only
+            // while the sample is inside its freshness window (the caller
+            // has already judged that; a stale sample never reaches here).
+            // An unknown transport defaults here: with no fresh LAN sample
+            // the context is away-from-LAN-polling by construction.
+            TelemetryConnectionPresentation(
+                "Away · relay live",
+                detail = "Away from scooter; showing live values via relay live.",
                 tone = TelemetryConnectionTone.SUCCESS,
             )
 

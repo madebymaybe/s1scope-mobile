@@ -100,6 +100,14 @@ data class SyncStatus(
     val gapsRecorded: Long = 0,
     val gapCount: Int = 0,
     val decodeErrors: Long = 0,
+    /** Live-telemetry frames accepted for display (ephemeral; never stored or acked). */
+    val liveFramesReceived: Long = 0,
+    /** Live frames dropped for an unsupported `payload_version`. */
+    val liveUnsupportedVersion: Long = 0,
+    /** Live frames dropped because their scooter id did not match the frame. */
+    val liveScooterMismatches: Long = 0,
+    /** Live frames dropped as stale or out-of-order at receipt. */
+    val liveStaleIgnored: Long = 0,
     val transportKind: SyncTransportKind? = null,
     val endpointHost: String? = null,
     val endpointPort: Int? = null,

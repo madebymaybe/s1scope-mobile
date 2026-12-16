@@ -3,11 +3,14 @@ package com.s1scope.mobile.data.sync
 import com.google.protobuf.ByteString
 import com.olaha.sync.v1.DeliveryGap
 import com.olaha.sync.v1.EncryptedBatch
+import com.olaha.sync.v1.LiveTelemetryFrame
 import com.olaha.sync.v1.PhoneDelivery
 import com.olaha.sync.v1.PhoneFrame
 import com.olaha.sync.v1.PhoneHello
 import com.olaha.sync.v1.RelayAuthentication
 import com.olaha.sync.v1.StoredAck
+import com.s1scope.mobile.data.StateParser
+import org.json.JSONObject
 import com.s1scope.mobile.log.AppLog
 import com.s1scope.mobile.log.LogMasking
 import kotlinx.coroutines.CancellationException
@@ -67,6 +70,11 @@ class SyncPreAuthTimeoutException(message: String) : IOException(message)
  *   watermark and redeliveries are deduped instead of re-stored.
  * - Record advisory `DeliveryGap`s for display. A gap never advances the
  *   watermark and is never treated as terminal loss.
+ * - Publish ephemeral `LiveTelemetryFrame`s (CONTRACT_SPEC §3.6, over either
+ *   the local scooter or the relay endpoint) to [latestLiveState] for display
+ *   only: payload v1 is decoded with [StateParser], but a live frame is never
+ *   written to the store, never ride-recorded, never advances a cursor, and
+ *   is never acknowledged. `latest_sequence` is informational and unused.
  * - Reconnect with jittered exponential backoff. A default-network change
  *   (Wi-Fi <-> mobile data) closes the current stream first, resets the
  *   backoff and reconnects immediately, so the endpoint never has to
@@ -114,6 +122,19 @@ class RelaySyncClient(
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
+
+    private val _latestLiveState = MutableStateFlow<LiveTelemetryState?>(null)
+
+    /**
+     * The freshest ephemeral live-telemetry sample received over the sync
+     * stream, or null before the first accepted frame. Display-only
+     * (CONTRACT_SPEC §3.6): in-memory for this client instance, never
+     * persisted, never stored in history, and never acknowledged. A sample
+     * stays here after its freshness window passes — callers must check
+     * [LiveTelemetryState.isFreshAt] (the UI selector does) rather than
+     * treating a non-null value as live.
+     */
+    val latestLiveState: StateFlow<LiveTelemetryState?> = _latestLiveState.asStateFlow()
 
     /** Sticky/fallback memory across attempts; fresh per client (per start/stop cycle). */
     private val endpointSelector = SyncEndpointSelector()
@@ -730,6 +751,9 @@ class RelaySyncClient(
 
                         PhoneDelivery.DeliveryCase.GAP -> handleGap(delivery.gap)
 
+                        PhoneDelivery.DeliveryCase.LIVE_TELEMETRY ->
+                            handleLiveTelemetry(delivery.liveTelemetry, endpoint)
+
                         PhoneDelivery.DeliveryCase.DELIVERY_NOT_SET -> Unit
                     }
                 }
@@ -848,6 +872,118 @@ class RelaySyncClient(
         }
     }
 
+    /**
+     * One ephemeral live frame (CONTRACT_SPEC §3.6), over whichever endpoint
+     * delivered it. Display only: this never calls the store, never sends a
+     * `StoredAck`, and never lets the frame near ride recording. Every drop
+     * path is a counter increment plus a payload-free log line — a malformed,
+     * unsupported, mismatched, or stale frame must not crash the stream.
+     *
+     * `latest_sequence` is deliberately ignored: informational only, never a
+     * watermark or an ack.
+     */
+    private fun handleLiveTelemetry(frame: LiveTelemetryFrame, endpoint: SyncEndpoint?) {
+        val scooterIdHex = Hex.encode(frame.scooterId.toByteArray())
+        if (frame.scooterId.isEmpty) {
+            AppLog.w(TAG, "live telemetry ignored: empty scooter_id")
+            update { it.copy(liveScooterMismatches = it.liveScooterMismatches + 1) }
+            return
+        }
+        if (frame.payloadVersion != LIVE_PAYLOAD_VERSION) {
+            AppLog.w(
+                TAG,
+                "live telemetry ignored: unsupported payload_version=" +
+                    "${frame.payloadVersion} scooter=${scooterIdHex.take(8)}…",
+            )
+            update { it.copy(liveUnsupportedVersion = it.liveUnsupportedVersion + 1) }
+            return
+        }
+        val receivedAtMillis = clock()
+        val json = frame.payload.toStringUtf8()
+        val parsed = try {
+            StateParser.parseDetailed(json)
+        } catch (error: Exception) {
+            // Never log the payload itself; the parser error is generic.
+            AppLog.w(
+                TAG,
+                "live telemetry ignored: payload decode failed " +
+                    "scooter=${scooterIdHex.take(8)}… ${error.javaClass.simpleName}",
+            )
+            update { it.copy(decodeErrors = it.decodeErrors + 1) }
+            return
+        }
+        // The v1 state shape carries no scooter id today, so the frame's id
+        // is authoritative. If a future payload does carry one, it must
+        // agree with the frame that routed it here.
+        payloadScooterIdHex(json)?.let { payloadIdHex ->
+            if (!payloadIdHex.equals(scooterIdHex, ignoreCase = true)) {
+                AppLog.w(
+                    TAG,
+                    "live telemetry ignored: payload scooter_id mismatch " +
+                        "frame=${scooterIdHex.take(8)}… payload=${payloadIdHex.take(8)}…",
+                )
+                update { it.copy(liveScooterMismatches = it.liveScooterMismatches + 1) }
+                return
+            }
+        }
+        val candidate = LiveTelemetryState(
+            state = parsed.state,
+            sentAtMillis = frame.sentAtUnixMs,
+            receivedAtMillis = receivedAtMillis,
+            scooterIdHex = scooterIdHex,
+            transportKind = endpoint?.kind,
+        )
+        if (!candidate.isFreshAt(receivedAtMillis)) {
+            // Already stale on arrival (a sane sent_at older than the
+            // freshness window): displaying it would show the past as live.
+            AppLog.d(
+                TAG,
+                "live telemetry ignored: stale on arrival scooter=${scooterIdHex.take(8)}… " +
+                    "sentAgeMs=${receivedAtMillis - candidate.sentAtMillis}",
+            )
+            update { it.copy(liveStaleIgnored = it.liveStaleIgnored + 1) }
+            return
+        }
+        val existing = _latestLiveState.value
+        if (existing != null &&
+            existing.scooterIdHex.equals(scooterIdHex, ignoreCase = true) &&
+            existing.isSentAtSane() && candidate.isSentAtSane() &&
+            candidate.sentAtMillis < existing.sentAtMillis
+        ) {
+            // Latest-wins by sending time: an out-of-order older frame must
+            // not replace the newer sample already on display.
+            AppLog.d(TAG, "live telemetry ignored: older than the displayed sample")
+            update { it.copy(liveStaleIgnored = it.liveStaleIgnored + 1) }
+            return
+        }
+        _latestLiveState.value = candidate
+        update { it.copy(liveFramesReceived = it.liveFramesReceived + 1) }
+        AppLog.d(
+            TAG,
+            "live telemetry scooter=${scooterIdHex.take(8)}… " +
+                "transport=${candidate.transportKind?.label ?: "unknown"} " +
+                "fields=${parsed.presentFieldCount}",
+        )
+    }
+
+    /**
+     * The optional scooter id carried inside a live payload, normalised to
+     * contiguous lower-case hex, or null when the payload names none (the
+     * v1 `GET /api/v1/state` shape has no such field). Only the id is read;
+     * the payload values themselves are never logged.
+     */
+    private fun payloadScooterIdHex(json: String): String? {
+        val raw = try {
+            val obj = JSONObject(json)
+            obj.optString("scooter_id").ifBlank { obj.optString("scooterId") }
+        } catch (_: Exception) {
+            return null
+        }
+        val normalized = raw.trim().lowercase()
+            .filter { it != ':' && it != '-' && !it.isWhitespace() }
+        return normalized.takeIf { it.isNotEmpty() }
+    }
+
     // --- frames -----------------------------------------------------------
 
     private fun helloFrame(phoneId: ByteArray): PhoneFrame = PhoneFrame.newBuilder()
@@ -944,6 +1080,9 @@ class RelaySyncClient(
     companion object {
         /** Matches the endpoints' supported contract version (ProtocolVersions). */
         const val PROTOCOL_VERSION: Int = 1
+
+        /** The only live-telemetry payload version this app decodes: UTF-8 JSON shaped like `GET /api/v1/state`. */
+        const val LIVE_PAYLOAD_VERSION: Int = 1
 
         private const val TAG = "RelaySync"
 

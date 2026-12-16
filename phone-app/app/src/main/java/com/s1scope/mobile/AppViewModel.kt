@@ -31,6 +31,7 @@ import com.s1scope.mobile.data.discovery.DiscoveryState
 import com.s1scope.mobile.data.discovery.ScooterDiscovery
 import com.s1scope.mobile.data.sync.AndroidNetworkMonitor
 import com.s1scope.mobile.data.sync.DefaultNetworkKind
+import com.s1scope.mobile.data.sync.LiveTelemetryState
 import com.s1scope.mobile.data.sync.RelaySyncClient
 import com.s1scope.mobile.data.sync.RelaySyncConfig
 import com.s1scope.mobile.data.sync.SyncEndpointInputs
@@ -137,6 +138,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .map { Unit },
     )
     val syncStatus: StateFlow<SyncStatus> get() = relayClient.status
+
+    /**
+     * Latest ephemeral live-stream sample from the sync stream (local scooter
+     * endpoint or relay), for display only. The home screen layers it under
+     * a fresh LAN poll via `selectDisplayedTelemetry`; it is never recorded
+     * into ride history and never affects ride recording.
+     */
+    val latestLiveState: StateFlow<LiveTelemetryState?>
+        get() = relayClient.latestLiveState
 
     /**
      * Home connection-card inputs: the presented slice of [syncStatus]

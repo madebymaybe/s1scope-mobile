@@ -72,7 +72,35 @@ fun TelemetryScreen(
             )
         },
     ) { padding ->
-        val state = viewModel.scooterState
+        // Ephemeral live-stream sample (local sync endpoint or relay), layered
+        // under a fresh LAN poll by selectDisplayedTelemetry: fresh LAN wins,
+        // else a fresh live-stream sample (received/sent within the 15s
+        // window) is shown — location included — else last-known LAN values.
+        // Live-stream samples are display-only: nothing here records them.
+        val liveTelemetry by viewModel.latestLiveState.collectAsState()
+        // Freshness transitions exactly once, at a window boundary: refresh
+        // the clock when a poll or a live frame lands, then sleep in a single
+        // delay until the earliest expiry (LAN grace or live-stream window)
+        // instead of ticking every second. When the live-stream sample ages
+        // out its wake recomputes the displayed source back to last-known LAN.
+        var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+        val lastPollAt = viewModel.lastPollAt
+        LaunchedEffect(lastPollAt, liveTelemetry?.receivedAtMillis, liveTelemetry?.sentAtMillis) {
+            val now = System.currentTimeMillis()
+            nowMillis = now
+            val waitMs = nextFreshnessTransitionDelayMillis(lastPollAt, liveTelemetry, now)
+                ?: return@LaunchedEffect
+            delay(waitMs)
+            nowMillis = System.currentTimeMillis()
+        }
+        val displayedTelemetry = selectDisplayedTelemetry(
+            lanState = viewModel.scooterState,
+            lanLastPollAtMillis = lastPollAt,
+            nowMillis = nowMillis,
+            liveTelemetry = liveTelemetry,
+            lastPollFailed = viewModel.lastPollFailed,
+        )
+        val state = displayedTelemetry.state
         LazyColumn(
             modifier = Modifier.padding(padding).fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
@@ -83,7 +111,9 @@ fun TelemetryScreen(
             // re-measures/re-lays items by position on every such change
             // (the visible flicker/jump); with keys each card keeps its
             // identity and only its content recomposes.
-            item(key = "connection") { ConnectionCard(viewModel) }
+            item(key = "connection") {
+                ConnectionCard(viewModel, displayedTelemetry, nowMillis)
+            }
             // No idle ride card: the scooter caches rides driven while the
             // phone is away, so an active local ride is the only state that
             // needs a card (see rideStatusPresentation).
@@ -144,35 +174,36 @@ fun TelemetryScreen(
 }
 
 @Composable
-private fun ConnectionCard(viewModel: AppViewModel) {
-    val state = viewModel.scooterState
+private fun ConnectionCard(
+    viewModel: AppViewModel,
+    displayedTelemetry: DisplayedTelemetry,
+    nowMillis: Long,
+) {
+    // The displayed state (LAN poll or live-stream sample) drives the
+    // frames/s figure and the telemetry status the pill reads.
+    val state = displayedTelemetry.state
     // Counter-free, distinct-until-changed inputs (see
     // AppViewModel.connectionSyncStatus): sync batch counters and
     // attempt-endpoint churn must not recompose this card several times a
     // second, nor alternate the endpoint text it shows.
     val connectionSync by viewModel.connectionSyncStatus.collectAsState()
     val syncStatus = connectionSync.toSyncStatus()
-    // Freshness transitions exactly once, at the grace boundary: sleep in
-    // a single delay until the last successful poll ages out (see
-    // staleTransitionDelayMillis) instead of ticking nowMillis every
-    // second. The old 1s loop, restarted by every ~2s poll, recomposed
-    // this card (and re-laid its rows) on every tick and on every poll —
-    // the flicker that lined up with the "Updated:" time changing. A poll
-    // failure does not move lastPollAt, so it neither restarts this delay
-    // nor flips the label inside the grace window; a new success restarts
-    // it with the new timestamp.
-    var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    // Freshness clock: owned by TelemetryScreen, which refreshes it when a
+    // poll or a live frame lands and then sleeps in a single delay until
+    // the earliest window expiry (LAN grace or live-stream freshness)
+    // instead of ticking every second — the old 1s loop was the flicker
+    // that lined up with the "Updated:" time changing. A poll failure does
+    // not move lastPollAt, so it neither restarts that delay nor flips the
+    // label inside the grace window.
     val lastPollAt = viewModel.lastPollAt
-    LaunchedEffect(lastPollAt) {
-        val waitMs = staleTransitionDelayMillis(lastPollAt, System.currentTimeMillis())
-            ?: return@LaunchedEffect
-        delay(waitMs)
-        nowMillis = System.currentTimeMillis()
-    }
     // Pure presentation (SyncStatusPresentation): LAN-live keeps the historic
-    // labels (only with a fresh live sample); away from the scooter network
-    // the card follows relay sync ("Away · relay syncing" / "…
-    // reconnecting") with last-known values, instead of a scary LAN error.
+    // labels (only with a fresh live sample); with no fresh LAN sample a
+    // fresh live-stream sample reads "Away · relay live" (source named in
+    // the detail); otherwise away from the scooter network the card follows
+    // relay sync ("Away · relay syncing" / "… reconnecting") with
+    // last-known values, instead of a scary LAN error. The LAN-freshness
+    // inputs deliberately still describe the LAN sample, never the
+    // live-stream one standing in for it on screen.
     val presentation = telemetryConnectionPresentation(
         isLanConnected = viewModel.isConnected,
         isAutoConnecting = viewModel.isAutoConnecting,
@@ -180,10 +211,12 @@ private fun ConnectionCard(viewModel: AppViewModel) {
         telemetryStatus = state?.telemetryStatus,
         syncStatus = syncStatus,
         hasConfiguredSession = viewModel.hasConfiguredSession,
-        hasScooterSample = state != null,
+        hasScooterSample = viewModel.scooterState != null,
         lastPollAtMillis = lastPollAt,
         nowMillis = nowMillis,
         presentedTransport = connectionSync.presentedTransport,
+        hasFreshLiveStream = displayedTelemetry.source == DisplayedTelemetrySource.LIVE_STREAM,
+        liveStreamTransportKind = displayedTelemetry.liveTelemetry?.transportKind,
     )
     // Throttled diagnostics: keyed on the *presented* label/tone only, so
     // this fires once per genuine presentation change (plus once on first
@@ -257,7 +290,16 @@ private fun ConnectionCard(viewModel: AppViewModel) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Updated ${viewModel.lastPollAt?.let(::formatTime) ?: "–"}",
+                    // Name the displayed source's update time: a live-stream
+                    // sample has no LAN poll time, and showing a stale poll
+                    // (or "–") beside live values would misdescribe them.
+                    // The pill/detail above already says "via relay live".
+                    "Updated " + when (displayedTelemetry.source) {
+                        DisplayedTelemetrySource.LIVE_STREAM ->
+                            displayedTelemetry.liveTelemetry?.receivedAtMillis
+                                ?.let(::formatTime) ?: "–"
+                        else -> viewModel.lastPollAt?.let(::formatTime) ?: "–"
+                    },
                     style = MaterialTheme.typography.bodySmall
                         .copy(fontFeatureSettings = "tnum"),
                     maxLines = 1,
