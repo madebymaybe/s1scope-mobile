@@ -6,10 +6,12 @@ import java.util.Locale
  * Pure construction of external-map links for a scooter-reported fix.
  *
  * Coordinates are displayed and linked exactly as the scooter reports them:
- * no platform coordinate offset correction is applied in this slice, and no
- * map SDK is involved. The geo URI targets whatever maps app the phone has;
- * the OpenStreetMap URI is the fallback when no app handles `geo:`.
- * Kept free of Android types so it can be unit tested on the JVM.
+ * no platform coordinate offset correction is applied in this slice. This
+ * file only builds the external links (no map SDK); the in-app osmdroid map
+ * (ui/LiveLocationMapHelpers.kt) reuses [hasFix]/[formatCoordinate] from
+ * here so both always agree. The geo URI targets whatever maps app the
+ * phone has; the OpenStreetMap URI is the fallback when no app handles
+ * `geo:`. Kept free of Android types so it can be unit tested on the JVM.
  */
 object ScooterLocationUri {
 

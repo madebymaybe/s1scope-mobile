@@ -3,7 +3,6 @@ package com.s1scope.mobile.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -407,14 +406,24 @@ private fun RideCard(presentation: RideStatusPresentation, onStopRide: () -> Uni
 
 /**
  * Scooter-reported live location. Coordinates are shown exactly as reported
- * (no platform offset correction). With a fix, tapping the card or its
- * button opens an external maps app via a `geo:` intent, falling back to
- * OpenStreetMap in the browser when no app handles `geo:`.
+ * (no platform offset correction). With a fix, an in-app OpenStreetMap
+ * (osmdroid) map shows the live marker and accuracy circle above the
+ * numeric rows; the button below it still opens an external maps app via
+ * a `geo:` intent, falling back to OpenStreetMap in the browser when no
+ * app handles `geo:`. The card itself is no longer tap-to-open: the map
+ * needs those touches for pan/zoom.
  */
 @Composable
 private fun LocationCard(state: ScooterState) {
     val context = LocalContext.current
-    val hasFix = ScooterLocationUri.hasFix(state.latitude, state.longitude)
+    // Keyed on the fix fields, not the state instance: a fresh ScooterState
+    // lands every poll/frame, but the map only needs a new fix object when
+    // the reported position/accuracy actually changed (the map view
+    // additionally memoises redraws/camera moves on the rounded fix).
+    val fix = remember(state.latitude, state.longitude, state.locationAccuracyM) {
+        liveLocationFix(state)
+    }
+    val hasFix = fix != null
 
     fun openInMaps() {
         val geoUri = ScooterLocationUri.geoUri(state.latitude, state.longitude) ?: return
@@ -432,9 +441,7 @@ private fun LocationCard(state: ScooterState) {
     }
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (hasFix) Modifier.clickable { openInMaps() } else Modifier),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -452,6 +459,13 @@ private fun LocationCard(state: ScooterState) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
+                // fix is non-null exactly when hasFix is (see above).
+                LiveLocationMap(fix!!, Modifier.fillMaxWidth())
+                Text(
+                    "Map data © OpenStreetMap contributors",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 val rows = remember(state) { locationItems(state) }
                 SignalList(rows)
                 Button(

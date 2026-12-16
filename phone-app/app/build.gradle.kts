@@ -7,6 +7,7 @@ plugins {
 }
 
 // gRPC/protobuf versions kept in step with relay/ and scooter-service/.
+val osmdroidVersion = "6.1.20"
 val grpcVersion = "1.85.1"
 val grpcKotlinVersion = "1.5.0"
 val protobufVersion = "4.36.2"
@@ -75,6 +76,16 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+
+    // In-app OpenStreetMap for the live scooter location (no API key; tiles
+    // are fetched from the public OSM tile service and cached on disk).
+    // 6.1.20 is the latest published release on Maven Central (Aug 2024).
+    // It was built against compileSdk 34 / targetSdk 33 with minSdk 1, so it
+    // consumes cleanly under this app's compileSdk 37 / targetSdk 35 /
+    // minSdk 29 — an older-compiled library AAR is fine, the reverse would
+    // not be. Apache-2.0; the "© OpenStreetMap contributors" attribution
+    // (osmdroid CopyrightOverlay, added in LiveLocationMapView) must stay.
+    implementation("org.osmdroid:osmdroid-android:$osmdroidVersion")
 
     debugImplementation(composeBom)
     debugImplementation("androidx.compose.ui:ui-tooling")

@@ -112,6 +112,13 @@ Deliberately light:
 - `activity-compose` 1.13.0, `lifecycle-runtime-compose` /
   `lifecycle-viewmodel-compose` 2.11.1, `kotlinx-coroutines-android` 1.10.2.
 - Tests: JUnit 4.13.2 and the real `org.json` implementation.
+- OpenStreetMap rendering: `org.osmdroid:osmdroid-android:6.1.20` (Apache-2.0,
+  the latest published release; built against compileSdk 34, consumed under
+  compileSdk 37 / targetSdk 35 / minSdk 29). No API key; tiles come from the
+  public OSM tile service and are disk-cached under `cacheDir/osmdroid`. The
+  live scooter marker and accuracy circle on the telemetry screen use it;
+  attribution ("© OpenStreetMap contributors", via osmdroid's
+  `CopyrightOverlay` plus a caption under the map) is always shown.
 
 No OkHttp/Retrofit (plain `HttpURLConnection`), no Room (plain SQLite), no
 DataStore (SharedPreferences), no navigation library.
