@@ -278,24 +278,32 @@ class BleProximityService : Service() {
 
         val latch = StartLatch()
         val callback = object : AdvertisingSetCallback() {
+            // The framework passes a null advertisingSet when the start
+            // fails, so both parameters must be nullable: a non-null
+            // declaration crashes the process on the failure path.
             override fun onAdvertisingSetStarted(
-                advertisingSet: AdvertisingSet,
+                advertisingSet: AdvertisingSet?,
                 txPower: Int,
                 status: Int,
             ) {
-                if (status == ADVERTISE_SUCCESS) latch.onSuccess()
-                else latch.onFailure(status)
+                if (status == ADVERTISE_SUCCESS && advertisingSet != null) {
+                    latch.onSuccess()
+                } else {
+                    latch.onFailure(status)
+                }
             }
 
             override fun onAdvertisingEnabled(
-                advertisingSet: AdvertisingSet,
+                advertisingSet: AdvertisingSet?,
                 enable: Boolean,
                 status: Int,
             ) {
                 // Some stacks report the start here instead of (or as well
                 // as) onAdvertisingSetStarted; the latch makes it idempotent.
                 // enable=false is the stop path and is ignored.
-                if (enable && status == ADVERTISE_SUCCESS) latch.onSuccess()
+                if (enable && status == ADVERTISE_SUCCESS && advertisingSet != null) {
+                    latch.onSuccess()
+                }
             }
         }
         advertiseCallback = callback
