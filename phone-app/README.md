@@ -50,15 +50,17 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 1. Put the phone on the same Wi-Fi network (or scooter hotspot) as the head
    unit.
-2. Open **S1 Scope** and enter the scooter host (e.g. `192.168.1.42`) and port
-   (`8765` by default).
-3. Optionally tap **Check reachability** - this calls the unauthenticated
-   `/api/v1/health` endpoint.
-4. Enter the API key shown on the head unit, or switch to **Pairing code** and
-   enter the 6-digit code displayed there. Pairing is single-use; the scooter
-   returns the API key, which the app saves.
-5. Tap **Connect**. The live screen polls every ~2 s while it is visible, and
-   samples are appended to the local ride log.
+2. Open **S1 Scope**. The scooter is found automatically over mDNS
+   (`_ola-telemetry._tcp`) and a single result is preselected; tap another
+   row to choose a different one if several are listed.
+3. Enter the 6-digit pairing code shown on the head unit and tap
+   **Pair & connect**. Pairing is single-use; the scooter returns the API key,
+   which the app saves for next time.
+4. **Advanced: manual entry** (collapsed by default) lets you set the host and
+   port (e.g. `192.168.1.42`, `8765`), paste an API key, or probe the
+   unauthenticated `/api/v1/health` endpoint with **Check reachability**.
+5. The live screen polls every ~2 s while it is visible, and samples are
+   appended to the local ride log.
 6. Open **Ride history** at any time to browse recorded rides and their
    samples.
 

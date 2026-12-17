@@ -31,6 +31,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +64,10 @@ fun ConnectionScreen(
         onPauseOrDispose { viewModel.stopDiscovery() }
     }
 
+    // The default flow is discovery + pairing code; host/port/API-key entry
+    // is tucked away behind "Advanced" so the first connection is short.
+    var showAdvanced by remember { mutableStateOf(false) }
+
     Scaffold { padding ->
         Column(
             modifier = Modifier
@@ -94,38 +99,80 @@ fun ConnectionScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                     NearbyScooters(viewModel)
-                    OutlinedTextField(
-                        value = viewModel.hostInput,
-                        onValueChange = { viewModel.hostInput = it },
-                        label = { Text("Scooter host") },
-                        placeholder = { Text("192.168.1.42") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = viewModel.portInput,
-                        onValueChange = { viewModel.portInput = it.filter(Char::isDigit).take(5) },
-                        label = { Text("Port") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = !viewModel.usePairingCode,
-                            onClick = { viewModel.usePairingCode = false },
-                            label = { Text("API key") },
-                        )
-                        FilterChip(
-                            selected = viewModel.usePairingCode,
-                            onClick = { viewModel.usePairingCode = true },
-                            label = { Text("Pairing code") },
-                        )
+                    // Collapsed: the pairing code is the whole form (the host
+                    // comes from discovery). Advanced: full manual entry.
+                    val pairingNow = if (showAdvanced) {
+                        viewModel.usePairingCode
+                    } else {
+                        viewModel.pairingCodeInput.isNotBlank()
                     }
 
-                    if (viewModel.usePairingCode) {
+                    if (showAdvanced) {
+                        OutlinedTextField(
+                            value = viewModel.hostInput,
+                            onValueChange = { viewModel.hostInput = it },
+                            label = { Text("Scooter host") },
+                            placeholder = { Text("192.168.1.42") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = viewModel.portInput,
+                            onValueChange = { viewModel.portInput = it.filter(Char::isDigit).take(5) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = !viewModel.usePairingCode,
+                                onClick = { viewModel.usePairingCode = false },
+                                label = { Text("API key") },
+                            )
+                            FilterChip(
+                                selected = viewModel.usePairingCode,
+                                onClick = { viewModel.usePairingCode = true },
+                                label = { Text("Pairing code") },
+                            )
+                        }
+
+                        if (viewModel.usePairingCode) {
+                            OutlinedTextField(
+                                value = viewModel.pairingCodeInput,
+                                onValueChange = {
+                                    viewModel.pairingCodeInput = it.filter(Char::isDigit).take(6)
+                                },
+                                label = { Text("6-digit pairing code") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                "The code is shown on the scooter head unit. Pairing is single-use and returns the API key.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            OutlinedTextField(
+                                value = viewModel.apiKeyInput,
+                                onValueChange = { viewModel.apiKeyInput = it },
+                                label = { Text("API key") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        TextButton(
+                            onClick = viewModel::testConnection,
+                            enabled = !viewModel.isCheckingHealth && !viewModel.isConnecting,
+                        ) {
+                            Text(if (viewModel.isCheckingHealth) "Checking…" else "Check reachability")
+                        }
+                    } else {
                         OutlinedTextField(
                             value = viewModel.pairingCodeInput,
                             onValueChange = {
@@ -134,20 +181,12 @@ fun ConnectionScreen(
                             label = { Text("6-digit pairing code") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Text(
-                            "The code is shown on the scooter head unit. Pairing is single-use and returns the API key.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        OutlinedTextField(
-                            value = viewModel.apiKeyInput,
-                            onValueChange = { viewModel.apiKeyInput = it },
-                            label = { Text("API key") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
+                            supportingText = {
+                                Text(
+                                    "Shown on the scooter head unit. Leave empty to connect " +
+                                        "with the saved API key."
+                                )
+                            },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -175,16 +214,9 @@ fun ConnectionScreen(
                         )
                     }
 
-                    TextButton(
-                        onClick = viewModel::testConnection,
-                        enabled = !viewModel.isCheckingHealth && !viewModel.isConnecting,
-                    ) {
-                        Text(if (viewModel.isCheckingHealth) "Checking…" else "Check reachability")
-                    }
-
                     Button(
                         onClick = {
-                            if (viewModel.usePairingCode) viewModel.pairAndConnect()
+                            if (pairingNow) viewModel.pairAndConnect()
                             else viewModel.connect()
                         },
                         enabled = !viewModel.isConnecting,
@@ -199,8 +231,12 @@ fun ConnectionScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("Connecting…")
                         } else {
-                            Text(if (viewModel.usePairingCode) "Pair & connect" else "Connect")
+                            Text(if (pairingNow) "Pair & connect" else "Connect")
                         }
+                    }
+
+                    TextButton(onClick = { showAdvanced = !showAdvanced }) {
+                        Text(if (showAdvanced) "Hide manual entry" else "Advanced: manual entry")
                     }
                 }
             }
@@ -560,6 +596,13 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
 @Composable
 private fun NearbyScooters(viewModel: AppViewModel) {
     val discovery by viewModel.discoveryState.collectAsState()
+
+    // Exactly one scooter on the network: prefill it, so the pairing code is
+    // the only thing left to type.
+    LaunchedEffect(discovery.scooters) {
+        val only = discovery.scooters.singleOrNull() ?: return@LaunchedEffect
+        if (viewModel.hostInput.isBlank()) viewModel.useDiscoveredScooter(only)
+    }
 
     Text(
         "Nearby scooters",

@@ -708,12 +708,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Fills the manual form from a discovered scooter. It deliberately does not
-     * connect: the API key or pairing code is still needed.
+     * Fills the connection form from a discovered scooter. It deliberately
+     * does not connect: the API key or pairing code is still needed. When the
+     * discovered address matches the last saved session, its API key is
+     * filled in too, so a returning user connects with one tap.
      */
     fun useDiscoveredScooter(scooter: DiscoveredScooter) {
         hostInput = scooter.host
         portInput = scooter.port.toString()
+        val saved = settingsStore.load()
+        if (saved.host == scooter.host && saved.port == scooter.port &&
+            saved.apiKey.isNotBlank()
+        ) {
+            apiKeyInput = saved.apiKey
+            usePairingCode = false
+        }
         connectionError = null
         healthMessage = null
     }
