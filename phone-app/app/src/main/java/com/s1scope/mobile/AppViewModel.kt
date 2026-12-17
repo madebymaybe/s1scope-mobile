@@ -13,6 +13,8 @@ import com.s1scope.mobile.data.BleSecretFetchResult
 import com.s1scope.mobile.data.BatteryHealthEstimate
 import com.s1scope.mobile.data.AutoConnectInputs
 import com.s1scope.mobile.data.AutoConnectRules
+import com.s1scope.mobile.data.ChargeSession
+import com.s1scope.mobile.data.ChargeSessionAnalyzer
 import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
 import com.s1scope.mobile.data.NetworkReturnAction
@@ -276,6 +278,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var rideSummaries by mutableStateOf<List<RideSummary>>(emptyList())
         private set
     var historyLoading by mutableStateOf(false)
+        private set
+
+    /** Charge sessions across all synced scooters, for the charge history screen. */
+    var chargeSessions by mutableStateOf<List<ChargeSession>>(emptyList())
+        private set
+    var chargeSessionsLoading by mutableStateOf(false)
         private set
     var selectedRide by mutableStateOf<RideSummary?>(null)
         private set
@@ -1365,6 +1373,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             syncGaps = syncRepository.gapsOnIo()
             syncedSummaries = syncRepository.summariesOnIo()
+        }
+    }
+
+    /**
+     * Loads every synced record and segments it into charge sessions for the
+     * charge history menu. Runs off the main thread; the analyzer is pure.
+     */
+    fun loadChargeSessions() {
+        if (chargeSessionsLoading) return
+        viewModelScope.launch {
+            chargeSessionsLoading = true
+            try {
+                chargeSessions = withContext(Dispatchers.IO) {
+                    ChargeSessionAnalyzer.analyze(controller.database.allSyncedSamples())
+                }
+            } catch (error: Exception) {
+                AppLog.w(TAG_CONNECT, "charge history load failed: ${error.message}")
+            } finally {
+                chargeSessionsLoading = false
+            }
         }
     }
 

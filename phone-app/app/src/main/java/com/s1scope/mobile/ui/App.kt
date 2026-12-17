@@ -103,6 +103,7 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
         AppScreen.HISTORY -> HistoryScreen(
             viewModel = viewModel,
             onBack = { navigateBack() },
+            onOpenCharging = { screen = AppScreen.CHARGE_HISTORY },
             onOpenRide = { ride ->
                 viewModel.openRide(ride)
                 screen = AppScreen.RIDE_DETAIL
@@ -111,6 +112,11 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
                 viewModel.openSyncedHistory(entry.summary)
                 screen = AppScreen.SYNCED_DETAIL
             },
+        )
+
+        AppScreen.CHARGE_HISTORY -> ChargeHistoryScreen(
+            viewModel = viewModel,
+            onBack = { navigateBack() },
         )
 
         AppScreen.RIDE_DETAIL -> RideDetailScreen(

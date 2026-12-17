@@ -219,6 +219,17 @@ object SyncSchema {
             "charging_voltage_v, pack_temperature_c " +
             "FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ? AND $COL_SEQUENCE > ? " +
             "ORDER BY $COL_SEQUENCE ASC LIMIT ?"
+
+    /**
+     * Every synced record in wall-clock order (all scooters). Used by
+     * history-wide analyses such as charge-session detection, which need the
+     * whole stream rather than one scooter's page.
+     */
+    const val SQL_SELECT_ALL_SAMPLES =
+        "SELECT $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, pack_voltage, odometer_km, " +
+            "latitude_deg, longitude_deg, battery_current_a, charging_current_a, " +
+            "charging_voltage_v, pack_temperature_c " +
+            "FROM $TABLE_RECORDS ORDER BY wall_ms ASC, $COL_SCOOTER_ID ASC, $COL_SEQUENCE ASC"
 }
 
 /**

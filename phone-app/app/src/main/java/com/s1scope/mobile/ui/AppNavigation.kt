@@ -3,7 +3,9 @@ package com.s1scope.mobile.ui
 import com.s1scope.mobile.data.AutoConnectDecision
 
 /** Top-level destinations of the app. */
-enum class AppScreen { CONNECT, TELEMETRY, HISTORY, RIDE_DETAIL, SYNCED_DETAIL, RELAY }
+enum class AppScreen {
+    CONNECT, TELEMETRY, HISTORY, CHARGE_HISTORY, RIDE_DETAIL, SYNCED_DETAIL, RELAY
+}
 
 /**
  * Where the system back button goes from [screen], or `null` when back should
@@ -38,6 +40,7 @@ fun backTarget(
     return when (screen) {
         AppScreen.CONNECT, AppScreen.TELEMETRY -> null
         AppScreen.HISTORY -> home
+        AppScreen.CHARGE_HISTORY -> AppScreen.HISTORY
         AppScreen.RIDE_DETAIL -> AppScreen.HISTORY
         AppScreen.SYNCED_DETAIL -> AppScreen.HISTORY
         AppScreen.RELAY -> home

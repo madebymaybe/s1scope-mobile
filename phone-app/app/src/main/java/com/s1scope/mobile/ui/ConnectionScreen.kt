@@ -604,6 +604,18 @@ private fun NearbyScooters(viewModel: AppViewModel) {
         if (viewModel.hostInput.isBlank()) viewModel.useDiscoveredScooter(only)
     }
 
+    // The search spinner must not run forever: on networks where mDNS is
+    // filtered (or the scooter's advert cannot be seen), say so and point at
+    // the saved/manual path after a short wait.
+    var searchTimedOut by remember { mutableStateOf(false) }
+    LaunchedEffect(discovery.searching, discovery.scooters) {
+        searchTimedOut = false
+        if (discovery.searching && discovery.scooters.isEmpty()) {
+            kotlinx.coroutines.delay(10_000)
+            searchTimedOut = true
+        }
+    }
+
     Text(
         "Nearby scooters",
         style = MaterialTheme.typography.labelLarge,
@@ -624,7 +636,17 @@ private fun NearbyScooters(viewModel: AppViewModel) {
             TextButton(onClick = viewModel::retryDiscovery) { Text("Search again") }
         }
 
-        discovery.scooters.isEmpty() && discovery.searching -> SearchingRow()
+        discovery.scooters.isEmpty() && discovery.searching ->
+            if (searchTimedOut) {
+                Text(
+                    "Still searching, but nothing found yet. You can connect with the saved " +
+                        "address below, or open Advanced to enter one.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                SearchingRow()
+            }
 
         discovery.scooters.isEmpty() -> Text(
             "No scooters found. Make sure the scooter and this phone are on the same " +

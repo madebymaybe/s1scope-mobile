@@ -56,6 +56,7 @@ import java.util.Locale
 fun HistoryScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit,
+    onOpenCharging: () -> Unit,
     onOpenRide: (RideSummary) -> Unit,
     onOpenSynced: (SyncedHistoryEntry) -> Unit,
 ) {
@@ -66,7 +67,10 @@ fun HistoryScreen(
             TopAppBar(
                 title = { Text("Ride history") },
                 navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
-                actions = { LogMenu() },
+                actions = {
+                    TextButton(onClick = onOpenCharging) { Text("Charging") }
+                    LogMenu()
+                },
             )
         },
     ) { padding ->

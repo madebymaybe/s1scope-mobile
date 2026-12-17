@@ -527,6 +527,39 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             }
         }
 
+    /**
+     * Every synced record in wall-clock order, for history-wide analyses
+     * (charge sessions). Unlike [syncedRecords] it is not scoped to one
+     * scooter and has no cursor: its callers are one-shot screens.
+     */
+    fun allSyncedSamples(): List<SyncedSample> =
+        readableDatabase.rawQuery(SyncSchema.SQL_SELECT_ALL_SAMPLES, null).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    val (latitudeDeg, longitudeDeg) = RideTrail.sanitizedPair(
+                        cursor.doubleOrNull("latitude_deg"),
+                        cursor.doubleOrNull("longitude_deg"),
+                    )
+                    add(
+                        SyncedSample(
+                            sequence = cursor.getLong(0),
+                            recordedAt = cursor.getLong(1),
+                            speedKmh = cursor.doubleOrNull("speed_kmh"),
+                            batteryPercent = cursor.doubleOrNull("battery_percent"),
+                            packVoltage = cursor.doubleOrNull("pack_voltage"),
+                            odometerKm = cursor.doubleOrNull("odometer_km"),
+                            latitudeDeg = latitudeDeg,
+                            longitudeDeg = longitudeDeg,
+                            batteryCurrentA = cursor.doubleOrNull("battery_current_a"),
+                            chargingCurrentA = cursor.doubleOrNull("charging_current_a"),
+                            chargingVoltageV = cursor.doubleOrNull("charging_voltage_v"),
+                            packTemperatureC = cursor.doubleOrNull("pack_temperature_c"),
+                        )
+                    )
+                }
+            }
+        }
+
     // --- battery capacity / SOH estimates ----------------------------------
     //
     // Estimates are a pure function of the synced_records stream, so they are
