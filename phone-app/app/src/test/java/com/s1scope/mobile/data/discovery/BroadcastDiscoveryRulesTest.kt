@@ -19,6 +19,8 @@ class BroadcastDiscoveryRulesTest {
         assertEquals("192.168.29.93", found?.host)
         assertEquals(8765, found?.port)
         assertEquals(BroadcastDiscoveryRules.SERVICE_NAME, found?.serviceName)
+        // Marked generic so an mDNS-named entry for the same address wins.
+        assertEquals(true, found?.viaBroadcast)
     }
 
     @Test

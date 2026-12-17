@@ -721,6 +721,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * discovered address matches the last saved session, its API key is
      * filled in too, so a returning user connects with one tap.
      */
+    /** The last saved scooter connection, or null when nothing is paired. */
+    val pairedScooter: ConnectionSettings?
+        get() = settingsStore.load().takeIf { it.host.isNotBlank() && it.apiKey.isNotBlank() }
+
+    /**
+     * Connects to the saved/paired scooter directly, without discovery:
+     * the connection form is filled from the persisted session first.
+     */
+    fun connectToPairedScooter() {
+        val saved = settingsStore.load()
+        if (saved.host.isBlank()) return
+        hostInput = saved.host
+        portInput = saved.port.toString()
+        apiKeyInput = saved.apiKey
+        usePairingCode = false
+        connect()
+    }
+
     fun useDiscoveredScooter(scooter: DiscoveredScooter) {
         hostInput = scooter.host
         portInput = scooter.port.toString()

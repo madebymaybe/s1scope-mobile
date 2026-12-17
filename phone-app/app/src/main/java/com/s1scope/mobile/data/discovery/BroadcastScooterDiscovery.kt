@@ -36,6 +36,7 @@ object BroadcastDiscoveryRules {
         val port = text.removePrefix(REPLY_PREFIX).trim().toIntOrNull() ?: return null
         if (port !in 1..65535) return null
         return ScooterDiscoveryRules.toDiscovered(SERVICE_NAME, host, port)
+            ?.copy(viaBroadcast = true)
     }
 
     /**

@@ -616,6 +616,20 @@ private fun NearbyScooters(viewModel: AppViewModel) {
         }
     }
 
+    // The scooter this phone is already paired with: connect in one tap
+    // without waiting for (or needing) discovery.
+    viewModel.pairedScooter?.let { paired ->
+        Text(
+            "Paired scooter",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        DiscoveredScooterRow(
+            DiscoveredScooter("Paired scooter", paired.host, paired.port),
+            actionLabel = "Connect",
+        ) { viewModel.connectToPairedScooter() }
+    }
+
     Text(
         "Nearby scooters",
         style = MaterialTheme.typography.labelLarge,
@@ -673,7 +687,11 @@ private fun SearchingRow() {
 }
 
 @Composable
-private fun DiscoveredScooterRow(scooter: DiscoveredScooter, onClick: () -> Unit) {
+private fun DiscoveredScooterRow(
+    scooter: DiscoveredScooter,
+    actionLabel: String = "Use",
+    onClick: () -> Unit,
+) {
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -697,7 +715,7 @@ private fun DiscoveredScooterRow(scooter: DiscoveredScooter, onClick: () -> Unit
                 )
             }
             Text(
-                "Use",
+                actionLabel,
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
             )

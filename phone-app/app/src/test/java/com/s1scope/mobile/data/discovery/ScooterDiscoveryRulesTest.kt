@@ -47,6 +47,19 @@ class ScooterDiscoveryRulesTest {
     }
 
     @Test
+    fun `the same scooter found by mDNS and broadcast is listed once`() {
+        val named = DiscoveredScooter("OlaHA Telemetry Service", "192.168.29.93", 8765)
+        val generic = DiscoveredScooter(
+            "S1 Scope", "192.168.29.93", 8765, viaBroadcast = true,
+        )
+        // Broadcast arrived first: the named mDNS entry replaces it.
+        val broadcastFirst = ScooterDiscoveryRules.upsert(emptyList(), generic)
+        assertEquals(listOf(named), ScooterDiscoveryRules.upsert(broadcastFirst, named))
+        // mDNS arrived first: the generic broadcast entry is ignored.
+        assertEquals(listOf(named), ScooterDiscoveryRules.upsert(listOf(named), generic))
+    }
+
+    @Test
     fun `remove drops a lost service and leaves the rest`() {
         val list = listOf(
             DiscoveredScooter("a", "192.168.1.10", 8765),

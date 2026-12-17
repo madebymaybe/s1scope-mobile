@@ -5,11 +5,19 @@ import kotlinx.coroutines.flow.StateFlow
 /** mDNS service type advertised by the scooter head unit on the LAN. */
 const val SCOOTER_SERVICE_TYPE = "_ola-telemetry._tcp"
 
-/** One scooter advertised over mDNS, already resolved to an address. */
+/**
+ * One scooter found on the LAN, already resolved to an address.
+ *
+ * [viaBroadcast] marks the generic fallback entry (mDNS was not delivered, so
+ * the scooter answered a UDP broadcast probe); it has no real service name.
+ * The same scooter can be found both ways, so [ScooterDiscoveryRules.upsert]
+ * keeps one entry per address and prefers the mDNS-named one.
+ */
 data class DiscoveredScooter(
     val serviceName: String,
     val host: String,
     val port: Int,
+    val viaBroadcast: Boolean = false,
 )
 
 /**
@@ -71,13 +79,23 @@ object ScooterDiscoveryRules {
     /**
      * Replaces an entry with the same service name (a re-advert may change the
      * address or port) and keeps the list stable and sorted for the UI.
+     *
+     * One physical scooter can be found twice - by mDNS (real name) and by the
+     * UDP-broadcast fallback (generic name) - so entries are also deduplicated
+     * by address, preferring the mDNS-named one in either arrival order.
      */
     fun upsert(
         existing: List<DiscoveredScooter>,
         scooter: DiscoveredScooter,
-    ): List<DiscoveredScooter> =
-        (existing.filterNot { it.serviceName == scooter.serviceName } + scooter)
+    ): List<DiscoveredScooter> {
+        val sameAddress = existing.filter { it.host == scooter.host && it.port == scooter.port }
+        // A generic broadcast entry never replaces a named mDNS entry.
+        if (scooter.viaBroadcast && sameAddress.any { !it.viaBroadcast }) return existing
+        return (existing - sameAddress.toSet())
+            .filterNot { it.serviceName == scooter.serviceName }
+            .plus(scooter)
             .sortedWith(compareBy({ it.serviceName }, { it.host }, { it.port }))
+    }
 
     /** Drops a service the network reported as gone. */
     fun remove(existing: List<DiscoveredScooter>, serviceName: String): List<DiscoveredScooter> =
