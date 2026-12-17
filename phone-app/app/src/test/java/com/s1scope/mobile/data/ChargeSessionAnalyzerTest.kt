@@ -105,11 +105,23 @@ class ChargeSessionAnalyzerTest {
         val discharging = SyncedSample(sequence = 1, recordedAt = 0, batteryCurrentA = -8.0)
         assertTrue(!ChargeSessionAnalyzer.isCharging(discharging))
         assertTrue(ChargeSessionAnalyzer.isCharging(chargingSample(0L)))
-        assertTrue(
-            ChargeSessionAnalyzer.isCharging(
-                SyncedSample(sequence = 2, recordedAt = 0, batteryCurrentA = 2.0)
-            )
+    }
+
+    @Test
+    fun regenWhileRidingIsNotCharging() {
+        // Positive pack current at speed is regenerative braking, not charging.
+        val regen = SyncedSample(
+            sequence = 1, recordedAt = 0, batteryCurrentA = 12.0, speedKmh = 25.0,
         )
+        assertTrue(!ChargeSessionAnalyzer.isCharging(regen))
+        // The same current while stationary means the pack is being charged.
+        val stationary = SyncedSample(
+            sequence = 2, recordedAt = 0, batteryCurrentA = 12.0, speedKmh = 0.0,
+        )
+        assertTrue(ChargeSessionAnalyzer.isCharging(stationary))
+        // Unknown speed is not trusted either.
+        val unknownSpeed = SyncedSample(sequence = 3, recordedAt = 0, batteryCurrentA = 12.0)
+        assertTrue(!ChargeSessionAnalyzer.isCharging(unknownSpeed))
     }
 
     @Test

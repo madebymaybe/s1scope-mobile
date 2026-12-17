@@ -93,12 +93,21 @@ object ChargeSessionAnalyzer {
         return sessions
     }
 
-    /** Charging according to the protocol's sign convention. */
+    /**
+     * Charging according to the protocol's sign convention.
+     *
+     * Charger output current is unambiguous. Pack current alone is not:
+     * regenerative braking also pushes current into the pack while riding,
+     * which produced many tiny bogus "sessions" throughout the day. A
+     * positive pack current therefore only counts while the scooter is
+     * stationary (speed exactly 0.0), where it means the pack is being
+     * charged without charger telemetry.
+     */
     fun isCharging(sample: SyncedSample): Boolean {
         val chargerCurrent = sample.chargingCurrentA
         if (chargerCurrent != null && chargerCurrent > 0.0) return true
         val packCurrent = sample.batteryCurrentA
-        return packCurrent != null && packCurrent > 0.0
+        return packCurrent != null && packCurrent > 0.0 && sample.speedKmh == 0.0
     }
 
     private fun summarize(run: List<SyncedSample>): ChargeSession? {
