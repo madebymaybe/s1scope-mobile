@@ -19,10 +19,19 @@ import com.s1scope.mobile.AppViewModel
 
 @Composable
 fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
-    // A configured user lands on telemetry (already connected, or while the
-    // one startup auto-reconnect runs); everyone else starts on the form.
+    // First run: only the setup menu. Once a scooter has been paired, the
+    // app opens on the home screen until the scooter is unpaired again.
+    var setupComplete by rememberSaveable {
+        mutableStateOf(viewModel.setupComplete)
+    }
     var screen by rememberSaveable {
-        mutableStateOf(initialScreen(viewModel.startupDecision))
+        mutableStateOf(
+            if (viewModel.setupComplete) {
+                initialScreen(viewModel.startupDecision)
+            } else {
+                AppScreen.CONNECT
+            }
+        )
     }
 
     // Android 13+: the active-ride notification needs POST_NOTIFICATIONS.
@@ -46,7 +55,7 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
         screen,
         viewModel.isConnected,
         hasConfiguredSession = viewModel.hasConfiguredSession,
-        explicitlyDisconnected = viewModel.explicitlyDisconnected,
+        explicitlyDisconnected = viewModel.explicitlyDisconnected || !setupComplete,
     )
 
     // Connecting (including a successful startup auto-reconnect) enters the
@@ -62,6 +71,7 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
         viewModel.hasConfiguredSession,
         viewModel.explicitlyDisconnected,
     ) {
+        if (!setupComplete) return@LaunchedEffect
         screen = screenAfterConnectionChange(
             current = screen,
             isConnected = viewModel.isConnected,
@@ -69,6 +79,14 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
             hasConfiguredSession = viewModel.hasConfiguredSession,
             explicitlyDisconnected = viewModel.explicitlyDisconnected,
         )
+    }
+
+    // A real connection completes the first-run setup and moves to home.
+    LaunchedEffect(viewModel.isConnected) {
+        if (viewModel.isConnected && viewModel.setupComplete && !setupComplete) {
+            setupComplete = true
+            screen = AppScreen.TELEMETRY
+        }
     }
 
     // One back path for the hardware/system button and the on-screen Back
@@ -92,12 +110,21 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
             viewModel = viewModel,
             onHistory = { screen = AppScreen.HISTORY },
             onRelay = { screen = AppScreen.RELAY },
+            // A first-time setup has nowhere to go back to; once configured,
+            // the home screen's settings entry reopens this form.
+            onBack = if (setupComplete) {
+                { screen = AppScreen.TELEMETRY }
+            } else {
+                null
+            },
+            onUnpaired = { setupComplete = false },
         )
 
         AppScreen.TELEMETRY -> TelemetryScreen(
             viewModel = viewModel,
             onHistory = { screen = AppScreen.HISTORY },
             onRelay = { screen = AppScreen.RELAY },
+            onSettings = { screen = AppScreen.CONNECT },
         )
 
         AppScreen.HISTORY -> HistoryScreen(

@@ -51,6 +51,7 @@ fun TelemetryScreen(
     viewModel: AppViewModel,
     onHistory: () -> Unit,
     onRelay: () -> Unit,
+    onSettings: () -> Unit,
 ) {
     // Polling runs in-process while the app is open; resuming only re-arms
     // that (plus the foreground service if a local ride is already active).
@@ -64,6 +65,7 @@ fun TelemetryScreen(
             TopAppBar(
                 title = { Text("Live telemetry") },
                 actions = {
+                    TextButton(onClick = onSettings) { Text("Settings") }
                     TextButton(onClick = onHistory) { Text("History") }
                     TextButton(onClick = onRelay) { Text("Relay") }
                     TextButton(onClick = { viewModel.disconnect() }) { Text("Disconnect") }

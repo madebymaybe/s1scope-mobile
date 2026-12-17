@@ -477,7 +477,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // Clear the startup attempt in the same beat as the connected
                 // flag flips, so the UI never sees "attempt finished but not
                 // connected" after a successful auto-reconnect.
-                if (state.connected) isAutoConnecting = false
+                if (state.connected) {
+                    isAutoConnecting = false
+                    // A real connection proves the first-run setup is done:
+                    // the app opens on the home screen from now on, until the
+                    // scooter is explicitly unpaired.
+                    if (!settingsStore.isSetupComplete()) {
+                        settingsStore.setSetupComplete(true)
+                        AppLog.i(TAG_CONNECT, "first-run setup completed")
+                    }
+                }
                 scooterState = state.scooterState
                 // Any fresh lock state supersedes the last confirmed BLE
                 // command: drop the hint and follow polling again. (Waiting
@@ -990,6 +999,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         controller.disconnect()
         healthMessage = null
         connectionError = null
+    }
+
+    /** True once a scooter has been paired (the setup menu is not shown again). */
+    val setupComplete: Boolean get() = settingsStore.isSetupComplete()
+
+    /**
+     * Forgets the paired scooter: stops discovery, disconnects, and clears
+     * every credential that belongs to the pairing (LAN host/key and the BLE
+     * secret). The setup menu is shown again. With [deleteHistory] the
+     * locally recorded rides and synced history are wiped too; otherwise
+     * they stay on the phone and reappear after re-pairing.
+     */
+    fun unpairScooter(deleteHistory: Boolean) {
+        AppLog.i(TAG_CONNECT, "unpair scooter (deleteHistory=$deleteHistory)")
+        stopDiscovery()
+        // Disconnect terminal: the startup auto-connect must not undo this.
+        disconnect()
+        setBleProximityAdvertising(false)
+        clearBleSecret()
+        settingsStore.clearPairing()
+        if (deleteHistory) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) {
+                    controller.database.deleteAllHistory()
+                }
+                loadHistory()
+                loadChargeSessions()
+            }
+        }
     }
 
     /** Ends the current ride but keeps the connection (and foreground polling) alive. */

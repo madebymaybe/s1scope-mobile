@@ -527,6 +527,22 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             }
         }
 
+    /** Wipes every locally recorded ride and all synced history (unpair). */
+    fun deleteAllHistory() {
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.delete("rides", null, null)
+            writableDatabase.delete("ride_samples", null, null)
+            writableDatabase.delete(SyncSchema.TABLE_RECORDS, null, null)
+            writableDatabase.delete(SyncSchema.TABLE_GAPS, null, null)
+            writableDatabase.delete(SyncSchema.TABLE_WATERMARKS, null, null)
+            writableDatabase.delete(SyncSchema.TABLE_BATTERY_HEALTH_ESTIMATES, null, null)
+            writableDatabase.setTransactionSuccessful()
+        } finally {
+            writableDatabase.endTransaction()
+        }
+    }
+
     /**
      * Every synced record in wall-clock order, for history-wide analyses
      * (charge sessions). Unlike [syncedRecords] it is not scoped to one

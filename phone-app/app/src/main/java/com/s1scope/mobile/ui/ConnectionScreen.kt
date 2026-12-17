@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +58,8 @@ fun ConnectionScreen(
     viewModel: AppViewModel,
     onHistory: () -> Unit,
     onRelay: () -> Unit,
+    onBack: (() -> Unit)? = null,
+    onUnpaired: () -> Unit = {},
 ) {
     // Discover only while the screen is resumed; manual entry works regardless.
     LifecycleResumeEffect(Unit) {
@@ -76,6 +79,11 @@ fun ConnectionScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 24.dp),
         ) {
+            // The setup menu has no back on first run; a returning user gets
+            // back to the home screen.
+            if (onBack != null) {
+                TextButton(onClick = onBack) { Text("Back") }
+            }
             Text(
                 "S1 Scope",
                 style = MaterialTheme.typography.headlineLarge,
@@ -98,7 +106,7 @@ fun ConnectionScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    NearbyScooters(viewModel)
+                    NearbyScooters(viewModel, onUnpaired = onUnpaired)
                     // Collapsed: the pairing code is the whole form (the host
                     // comes from discovery). Advanced: full manual entry.
                     val pairingNow = if (showAdvanced) {
@@ -594,7 +602,7 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
  * fallback when nothing is found.
  */
 @Composable
-private fun NearbyScooters(viewModel: AppViewModel) {
+private fun NearbyScooters(viewModel: AppViewModel, onUnpaired: () -> Unit) {
     val discovery by viewModel.discoveryState.collectAsState()
 
     // Exactly one scooter on the network: prefill it, so the pairing code is
@@ -628,6 +636,43 @@ private fun NearbyScooters(viewModel: AppViewModel) {
             DiscoveredScooter("Paired scooter", paired.host, paired.port),
             actionLabel = "Connect",
         ) { viewModel.connectToPairedScooter() }
+        // Forgetting the scooter is the only way back to the first-run setup
+        // menu. The user chooses whether local history survives it.
+        var showUnpairDialog by remember { mutableStateOf(false) }
+        TextButton(onClick = { showUnpairDialog = true }) {
+            Text("Unpair this scooter")
+        }
+        if (showUnpairDialog) {
+            AlertDialog(
+                onDismissRequest = { showUnpairDialog = false },
+                title = { Text("Unpair this scooter?") },
+                text = {
+                    Text(
+                        "The app forgets the saved connection and the BLE secret, and the " +
+                            "setup menu is shown again. Choose whether to keep the ride and " +
+                            "charge history on this phone."
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showUnpairDialog = false
+                            viewModel.unpairScooter(deleteHistory = false)
+                            onUnpaired()
+                        }
+                    ) { Text("Unpair, keep history") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            showUnpairDialog = false
+                            viewModel.unpairScooter(deleteHistory = true)
+                            onUnpaired()
+                        }
+                    ) { Text("Unpair and delete history") }
+                },
+            )
+        }
     }
 
     Text(

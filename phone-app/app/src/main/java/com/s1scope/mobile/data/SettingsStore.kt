@@ -25,6 +25,30 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    /**
+     * True once a scooter has been paired at least once: the first-run setup
+     * menu is shown only while this is false. Unpairing resets it.
+     */
+    fun isSetupComplete(): Boolean = prefs.getBoolean(KEY_SETUP_COMPLETE, false)
+
+    fun setSetupComplete(complete: Boolean) {
+        prefs.edit().putBoolean(KEY_SETUP_COMPLETE, complete).apply()
+    }
+
+    /**
+     * Drops every credential that belongs to the scooter pairing: the LAN
+     * host/key and the BLE secret (its counter is deliberately kept, so a
+     * re-pair cannot look like a replay). History and the phone id stay.
+     */
+    fun clearPairing() {
+        prefs.edit()
+            .remove(KEY_HOST)
+            .remove(KEY_API_KEY)
+            .remove(KEY_BLE_SECRET_HEX)
+            .putBoolean(KEY_SETUP_COMPLETE, false)
+            .apply()
+    }
+
     // --- session-left-enabled flag ----------------------------------------
 
     /**
@@ -164,6 +188,7 @@ class SettingsStore(context: Context) {
         const val KEY_HOST = "host"
         const val KEY_PORT = "port"
         const val KEY_API_KEY = "api_key"
+        const val KEY_SETUP_COMPLETE = "setup_complete"
 
         const val KEY_RELAY_HOST = "relay_host"
         const val KEY_RELAY_PORT = "relay_port"
