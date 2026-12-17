@@ -5,6 +5,7 @@ import com.olaha.protocol.DevEnvelope
 import com.olaha.protocol.FieldValue
 import com.olaha.protocol.RecordKind
 import com.olaha.protocol.RecordPayload
+import com.olaha.protocol.RelayAuth
 import com.olaha.protocol.SampleField
 import com.olaha.protocol.SampleFieldId
 import com.olaha.protocol.ScooterId
@@ -59,6 +60,56 @@ class RelaySyncClientTest {
         assertArrayEquals(PhoneId.fromHex(phoneIdHex), fake.hellos[0].phoneId.toByteArray())
         assertEquals("placeholder auth is still sent", 1, fake.authentications.size)
         assertTrue(fake.authentications[0].challengeResponseNonce.size() > 0)
+    }
+
+    @Test(timeout = 15_000)
+    fun `provisioned relay hello and authentication carry the phone identity proof`() {
+        val relayKeys = RelayAuth.generateKeyPair()
+        val phoneKeys = RelayAuth.generateKeyPair()
+        relayTest(
+            fake = FakePhoneRelay(closeAfterDeliveries = true),
+            config = RelaySyncConfig(
+                host = "in-process",
+                port = 1,
+                enabled = true,
+                phoneIdHex = phoneIdHex,
+                relayPublicKeyHex = Hex.encode(relayKeys.publicKey),
+            ),
+            identity = phoneKeys,
+        ) { fake, _, client, channel ->
+            GrpcRelayTransport(channel).connect().use { client.runSession(it) }
+            assertArrayEquals(phoneKeys.publicKey, fake.hellos.single().identityPublicKey.toByteArray())
+            val authentication = fake.authentications.single()
+            assertEquals(12, authentication.challengeResponseNonce.size())
+            assertEquals(16, authentication.confirmationTag.size())
+        }
+    }
+
+    @Test(timeout = 15_000)
+    fun `local endpoint keeps its legacy handshake even with a relay key configured`() {
+        val relayKeys = RelayAuth.generateKeyPair()
+        val phoneKeys = RelayAuth.generateKeyPair()
+        relayTest(
+            fake = FakePhoneRelay(closeAfterDeliveries = true),
+            config = RelaySyncConfig(
+                host = "in-process",
+                port = 1,
+                enabled = true,
+                phoneIdHex = phoneIdHex,
+                relayPublicKeyHex = Hex.encode(relayKeys.publicKey),
+            ),
+            identity = phoneKeys,
+        ) { fake, _, client, channel ->
+            val local = SyncEndpoint(
+                kind = SyncTransportKind.LOCAL_SCOOTER,
+                host = "127.0.0.1",
+                port = SyncEndpoint.LOCAL_SYNC_PORT,
+                tls = false,
+                apiKey = "test-key",
+            )
+            GrpcRelayTransport(channel).connect().use { client.runSession(it, local) }
+            assertTrue(fake.authentications.single().confirmationTag.isEmpty)
+        }
     }
 
     @Test(timeout = 15_000)
@@ -270,11 +321,19 @@ class RelaySyncClientTest {
     private fun relayTest(
         fake: FakePhoneRelay,
         store: InMemorySyncStore = InMemorySyncStore(fake.events),
+        config: RelaySyncConfig = RelaySyncConfig(
+            host = "in-process",
+            port = 1,
+            enabled = true,
+            phoneIdHex = phoneIdHex,
+        ),
+        identity: RelayAuth.KeyPair? = null,
         block: suspend (FakePhoneRelay, InMemorySyncStore, RelaySyncClient, ManagedChannel) -> Unit,
     ) = runBlocking {
         val client = RelaySyncClient(
             store = store,
-            config = { RelaySyncConfig(host = "in-process", port = 1, enabled = true, phoneIdHex = phoneIdHex) },
+            config = { config },
+            identity = identity,
         )
         val name = InProcessServerBuilder.generateName()
         val server = InProcessServerBuilder.forName(name).addService(fake).build().start()

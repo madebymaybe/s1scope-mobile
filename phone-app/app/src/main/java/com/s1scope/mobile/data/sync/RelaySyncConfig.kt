@@ -21,8 +21,13 @@ data class RelaySyncConfig(
     val enabled: Boolean = false,
     val phoneIdHex: String = "",
     val preferLocalSync: Boolean = true,
+    /** Pinned relay X25519 public key, as 64 hex characters (32 bytes). */
+    val relayPublicKeyHex: String = "",
 ) {
     fun phoneIdBytes(): ByteArray? = PhoneId.fromHex(phoneIdHex)
+
+    fun relayPublicKeyBytes(): ByteArray? =
+        Hex.decode(relayPublicKeyHex.trim())?.takeIf { it.size == 32 }
 
     /** True when the relay fallback endpoint itself is usable. */
     fun isConfigured(): Boolean =

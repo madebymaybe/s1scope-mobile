@@ -1,8 +1,10 @@
 package com.s1scope.mobile.data
 
 import android.content.Context
+import com.olaha.protocol.RelayAuth
 import com.s1scope.mobile.data.ble.BleUnlockAuth
 import com.s1scope.mobile.data.ble.ProximityCounterRules
+import com.s1scope.mobile.data.sync.Hex
 import com.s1scope.mobile.data.sync.PhoneId
 import com.s1scope.mobile.data.sync.RelaySyncConfig
 
@@ -163,6 +165,7 @@ class SettingsStore(context: Context) {
         // the setting: the scooter's local sync server is the fast path and
         // the relay remains the fallback.
         preferLocalSync = prefs.getBoolean(KEY_PREFER_LOCAL_SYNC, true),
+        relayPublicKeyHex = prefs.getString(KEY_RELAY_PUBLIC_KEY, "") ?: "",
     )
 
     fun saveRelay(config: RelaySyncConfig) {
@@ -173,7 +176,36 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_RELAY_ENABLED, config.enabled)
             .putString(KEY_PHONE_ID, config.phoneIdHex)
             .putBoolean(KEY_PREFER_LOCAL_SYNC, config.preferLocalSync)
+            .putString(KEY_RELAY_PUBLIC_KEY, config.relayPublicKeyHex.trim().lowercase())
             .apply()
+    }
+
+    /**
+     * Persistent phone identity for relay stream proofs. Only the public key
+     * is shown to users; this private key is never logged or copied to the UI.
+     * Corrupt stored material fails closed instead of silently rebinding a new
+     * identity at the relay (which uses bind-once registration).
+     */
+    fun relayIdentity(): RelayAuth.KeyPair = synchronized(RELAY_IDENTITY_LOCK) {
+        val stored = prefs.getString(KEY_RELAY_IDENTITY_PRIVATE_KEY, null)
+        if (stored != null) {
+            val privateKey = Hex.decode(stored)
+                ?: throw IllegalStateException("Stored relay identity is corrupt")
+            if (privateKey.size != RelayAuth.KEY_BYTES) {
+                throw IllegalStateException("Stored relay identity has an invalid size")
+            }
+            return@synchronized RelayAuth.KeyPair(
+                privateKey,
+                RelayAuth.publicKeyOf(privateKey),
+            )
+        }
+        val created = RelayAuth.generateKeyPair()
+        check(
+            prefs.edit()
+                .putString(KEY_RELAY_IDENTITY_PRIVATE_KEY, Hex.encode(created.privateKey))
+                .commit(),
+        ) { "Could not persist relay identity" }
+        created
     }
 
     private fun ensurePhoneId(): String {
@@ -195,6 +227,8 @@ class SettingsStore(context: Context) {
         const val KEY_RELAY_TLS = "relay_tls"
         const val KEY_RELAY_ENABLED = "relay_enabled"
         const val KEY_PREFER_LOCAL_SYNC = "prefer_local_sync"
+        const val KEY_RELAY_PUBLIC_KEY = "relay_public_key_hex"
+        const val KEY_RELAY_IDENTITY_PRIVATE_KEY = "relay_identity_private_key_hex"
         const val KEY_PHONE_ID = "phone_id"
         const val KEY_RECORDING_ENABLED = "recording_enabled"
         const val KEY_PACK_CAPACITY_WH = "pack_capacity_wh"
@@ -204,5 +238,6 @@ class SettingsStore(context: Context) {
 
         /** Process-wide lock for the proximity counter read-modify-write. */
         val COUNTER_LOCK = Any()
+        val RELAY_IDENTITY_LOCK = Any()
     }
 }

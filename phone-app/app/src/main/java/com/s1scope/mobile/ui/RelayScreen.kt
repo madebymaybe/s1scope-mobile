@@ -102,6 +102,17 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     checked = viewModel.relayTls,
                     onCheckedChange = { viewModel.relayTls = it },
                 )
+                OutlinedTextField(
+                    value = viewModel.relayPublicKeyInput,
+                    onValueChange = { viewModel.relayPublicKeyInput = it.trim() },
+                    label = { Text("Relay public key") },
+                    placeholder = { Text("64 hex characters") },
+                    singleLine = true,
+                    supportingText = {
+                        Text("Provision this once from the relay administrator; it pins relay authentication.")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 ToggleRow(
                     label = "Prefer local scooter sync",
                     checked = viewModel.preferLocalSync,
@@ -131,6 +142,17 @@ fun RelayScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 PhoneIdRow(viewModel.relayPhoneId)
+                Text(
+                    "Phone identity public key",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                PhoneIdRow(
+                    phoneId = viewModel.relayPhoneIdentityPublicKey,
+                    title = "Phone identity public key",
+                    description = "Copy this public key into S1Scope Node → Companion settings " +
+                        "so the scooter can authorize this phone. It is not a secret.",
+                )
                 viewModel.relaySettingsError?.let { message ->
                     Text(
                         message,
@@ -220,7 +242,12 @@ private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean
  * is a routing handle, not a secret key, so showing and copying it is safe.
  */
 @Composable
-private fun PhoneIdRow(phoneId: String) {
+private fun PhoneIdRow(
+    phoneId: String,
+    title: String = "Phone ID",
+    description: String = "This ID identifies this phone to the relay. Enter or register it on the scooter " +
+        "under S1Scope Node → Companion settings.",
+) {
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
@@ -247,7 +274,7 @@ private fun PhoneIdRow(phoneId: String) {
                 onClick = {
                     scope.launch {
                         clipboard.setClipEntry(
-                            ClipEntry(ClipData.newPlainText("Phone ID", phoneId)),
+                            ClipEntry(ClipData.newPlainText(title, phoneId)),
                         )
                         copied = true
                     }
@@ -257,8 +284,7 @@ private fun PhoneIdRow(phoneId: String) {
             }
         }
         Text(
-            "This ID identifies this phone to the relay. Enter or register it on the scooter " +
-                "under S1Scope Node → Companion settings.",
+            description,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

@@ -1,6 +1,7 @@
 package com.s1scope.mobile.data.sync
 
 import com.google.protobuf.ByteString
+import com.olaha.protocol.RelayAuth
 import com.olaha.sync.v1.DeliveryGap
 import com.olaha.sync.v1.EncryptedBatch
 import com.olaha.sync.v1.LiveTelemetryFrame
@@ -8,6 +9,7 @@ import com.olaha.sync.v1.PhoneDelivery
 import com.olaha.sync.v1.PhoneFrame
 import com.olaha.sync.v1.PhoneHello
 import com.olaha.sync.v1.RelayAuthentication
+import com.olaha.sync.v1.RelayChallenge
 import com.olaha.sync.v1.StoredAck
 import com.s1scope.mobile.data.StateParser
 import org.json.JSONObject
@@ -119,6 +121,8 @@ class RelaySyncClient(
      */
     private val localPreAuthTimeoutMs: Long = SyncEndpoint.LOCAL_PRE_AUTH_TIMEOUT_MS,
     private val relayPreAuthTimeoutMs: Long = SyncEndpoint.RELAY_PRE_AUTH_TIMEOUT_MS,
+    /** Persistent phone identity; null preserves the legacy dev handshake. */
+    private val identity: RelayAuth.KeyPair? = null,
 ) {
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
@@ -696,7 +700,7 @@ class RelaySyncClient(
         val phoneId = cfg.phoneIdBytes()
             ?: throw IllegalStateException("phone id is not a 16-byte hex id")
         if (endpoint != null) updateTransport(endpoint)
-        val challenge = CompletableDeferred<Unit>()
+        val challenge = CompletableDeferred<RelayChallenge>()
         // Highest watermark already acknowledged on this stream, per scooter.
         // Fresh per stream/transport: the durable store watermark decides
         // what is acked, so a redelivery after a transport switch is acked
@@ -719,8 +723,8 @@ class RelaySyncClient(
             try {
                 withTimeout(timeoutMs) {
                     connection.send(helloFrame(phoneId))
-                    challenge.await()
-                    connection.send(authenticationFrame())
+                    val issuedChallenge = challenge.await()
+                    connection.send(authenticationFrame(issuedChallenge, cfg, endpoint))
                 }
                 AppLog.i(TAG, "authenticated; syncing")
                 if (endpoint != null) endpointSelector.onAuthenticated(endpoint)
@@ -744,7 +748,7 @@ class RelaySyncClient(
             try {
                 connection.deliveries().collect { delivery ->
                     when (delivery.deliveryCase) {
-                        PhoneDelivery.DeliveryCase.CHALLENGE -> challenge.complete(Unit)
+                        PhoneDelivery.DeliveryCase.CHALLENGE -> challenge.complete(delivery.challenge)
 
                         PhoneDelivery.DeliveryCase.BATCH ->
                             handleBatch(delivery.batch, connection, acked)
@@ -991,22 +995,45 @@ class RelaySyncClient(
             PhoneHello.newBuilder()
                 .setProtocolVersion(PROTOCOL_VERSION)
                 .setPhoneId(ByteString.copyFrom(phoneId))
-                // TODO(security): identity_public_key is part of the pending
-                // end-to-end security review. The dev endpoints route on the id.
-                .setIdentityPublicKey(ByteString.EMPTY)
+                .setIdentityPublicKey(
+                    identity?.publicKey?.let(ByteString::copyFrom) ?: ByteString.EMPTY,
+                )
                 .build()
         )
         .build()
 
-    private fun authenticationFrame(): PhoneFrame = PhoneFrame.newBuilder()
-        .setAuthentication(
+    private fun authenticationFrame(
+        challenge: RelayChallenge,
+        cfg: RelaySyncConfig,
+        endpoint: SyncEndpoint?,
+    ): PhoneFrame {
+        val relayPublicKey = cfg.relayPublicKeyBytes()
+        val keyPair = identity
+        val isRelay = endpoint?.kind != SyncTransportKind.LOCAL_SCOOTER
+        val authentication = if (isRelay && keyPair != null && relayPublicKey != null) {
+            val (nonce, tag) = RelayAuth.deviceConfirmation(
+                role = RelayAuth.ROLE_PHONE,
+                deviceId = cfg.phoneIdBytes()
+                    ?: throw IllegalStateException("phone id is not a 16-byte hex id"),
+                devicePrivateKey = keyPair.privateKey,
+                relayId = challenge.relayId.toByteArray(),
+                relayPublicKey = relayPublicKey,
+                challenge = challenge.challenge.toByteArray(),
+            ) ?: throw IllegalStateException("relay identity proof could not be generated")
             RelayAuthentication.newBuilder()
-                // TODO(security): placeholder challenge response. It proves
-                // nothing; the real nonce/tag construction is pending review.
+                .setChallengeResponseNonce(ByteString.copyFrom(nonce))
+                .setConfirmationTag(ByteString.copyFrom(tag))
+                .build()
+        } else {
+            // The LAN server intentionally retains its API-key development
+            // handshake. The relay placeholder is only for migration while
+            // require_stream_authentication is disabled.
+            RelayAuthentication.newBuilder()
                 .setChallengeResponseNonce(ByteString.copyFrom(DEV_CHALLENGE_RESPONSE))
                 .build()
-        )
-        .build()
+        }
+        return PhoneFrame.newBuilder().setAuthentication(authentication).build()
+    }
 
     private fun storedAckFrame(watermark: ScooterWatermark): PhoneFrame = PhoneFrame.newBuilder()
         .setStoredAck(

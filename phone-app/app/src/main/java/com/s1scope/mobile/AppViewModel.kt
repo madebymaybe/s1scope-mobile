@@ -35,6 +35,7 @@ import com.s1scope.mobile.data.discovery.DiscoveryState
 import com.s1scope.mobile.data.discovery.ScooterDiscovery
 import com.s1scope.mobile.data.sync.AndroidNetworkMonitor
 import com.s1scope.mobile.data.sync.DefaultNetworkKind
+import com.s1scope.mobile.data.sync.Hex
 import com.s1scope.mobile.data.sync.LiveTelemetryState
 import com.s1scope.mobile.data.sync.RelaySyncClient
 import com.s1scope.mobile.data.sync.RelaySyncConfig
@@ -84,6 +85,7 @@ import kotlinx.coroutines.withContext
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsStore = SettingsStore(application)
+    private val relayIdentity = settingsStore.relayIdentity()
     private val controller = RideSessionController.get(application)
     private val bleUnlockClient = BleUnlockClient(application)
     private var bleUnlockJob: Job? = null
@@ -152,6 +154,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .distinctUntilChanged()
             .drop(1)
             .map { Unit },
+        identity = relayIdentity,
     )
     val syncStatus: StateFlow<SyncStatus> get() = relayClient.status
 
@@ -365,6 +368,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var preferLocalSync by mutableStateOf(true)
     var relayPhoneId by mutableStateOf("")
         private set
+    var relayPhoneIdentityPublicKey by mutableStateOf("")
+        private set
+    var relayPublicKeyInput by mutableStateOf("")
     var relaySettingsError by mutableStateOf<String?>(null)
     var syncedSummaries by mutableStateOf<List<SyncedSummary>>(emptyList())
         private set
@@ -463,6 +469,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         relayEnabled = relay.enabled
         preferLocalSync = relay.preferLocalSync
         relayPhoneId = relay.phoneIdHex
+        relayPhoneIdentityPublicKey = Hex.encode(relayIdentity.publicKey)
+        relayPublicKeyInput = relay.relayPublicKeyHex
         // The client decides: it starts when either the relay fallback or a
         // local scooter endpoint (saved LAN host + API key) is available, so
         // local sync works even with the relay disabled.
@@ -1401,9 +1409,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             relaySettingsError = "Port must be a number between 1 and 65535."
             return
         }
+        val relayPublicKey = relayPublicKeyInput.trim().lowercase()
+        if (relayPublicKey.isNotEmpty() && Hex.decode(relayPublicKey)?.size != 32) {
+            relaySettingsError = "Relay public key must be exactly 64 hex characters (32 bytes)."
+            return
+        }
         val validPort = port?.takeIf { it in 1..65535 } ?: RelaySyncConfig.DEFAULT_PORT
         relayHostInput = host
         relayPortInput = validPort.toString()
+        relayPublicKeyInput = relayPublicKey
         relaySettingsError = null
         val config = RelaySyncConfig(
             host = host,
@@ -1412,6 +1426,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             enabled = relayEnabled,
             phoneIdHex = relayPhoneId,
             preferLocalSync = preferLocalSync,
+            relayPublicKeyHex = relayPublicKey,
         )
         relayConfig = config
         settingsStore.saveRelay(config)
