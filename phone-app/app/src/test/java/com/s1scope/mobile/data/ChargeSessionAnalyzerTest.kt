@@ -18,7 +18,9 @@ class ChargeSessionAnalyzerTest {
     ) = SyncedSample(
         sequence = sequence,
         recordedAt = atMs,
+        speedKmh = 0.0,
         batteryPercent = batteryPercent,
+        batteryCurrentA = currentA,
         chargingCurrentA = currentA,
         chargingVoltageV = voltageV,
         packTemperatureC = temperatureC,
@@ -111,7 +113,8 @@ class ChargeSessionAnalyzerTest {
     fun regenWhileRidingIsNotCharging() {
         // Positive pack current at speed is regenerative braking, not charging.
         val regen = SyncedSample(
-            sequence = 1, recordedAt = 0, batteryCurrentA = 12.0, speedKmh = 25.0,
+            sequence = 1, recordedAt = 0, batteryCurrentA = 12.0,
+            chargingCurrentA = 12.0, speedKmh = 25.0,
         )
         assertTrue(!ChargeSessionAnalyzer.isCharging(regen))
         // The same current while stationary means the pack is being charged.
@@ -136,7 +139,8 @@ class ChargeSessionAnalyzerTest {
             SyncedSample(
                 sequence = it.toLong(),
                 recordedAt = it * 60_000L,
-                chargingCurrentA = 5.0,
+                speedKmh = 0.0,
+                batteryCurrentA = 5.0,
             )
         }
         val session = ChargeSessionAnalyzer.analyze(chargingNoVoltage).single()
