@@ -33,6 +33,15 @@ class AndroidScooterDiscovery(context: Context) : ScooterDiscovery {
     private var listener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    // Broadcast fallback: mDNS multicast is not delivered to every scooter
+    // head unit, so a UDP-broadcast probe runs alongside the NSD search and
+    // its results are merged into the same list.
+    private val broadcastDiscovery = BroadcastScooterDiscovery(
+        onFound = { scooter ->
+            _state.update { it.copy(scooters = ScooterDiscoveryRules.upsert(it.scooters, scooter)) }
+        }
+    )
+
     // NsdManager callbacks run on its own thread; the queue is shared with
     // start/stop on the main thread.
     private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
@@ -48,6 +57,7 @@ class AndroidScooterDiscovery(context: Context) : ScooterDiscovery {
         if (running) return
         running = true
         acquireMulticastLock()
+        broadcastDiscovery.start()
         _state.update { it.copy(searching = true, error = null) }
 
         val discoveryListener = object : NsdManager.DiscoveryListener {
@@ -125,6 +135,7 @@ class AndroidScooterDiscovery(context: Context) : ScooterDiscovery {
 
     override fun stop() {
         running = false
+        broadcastDiscovery.stop()
         val active = listener
         listener = null
         resolveQueue.clear()
