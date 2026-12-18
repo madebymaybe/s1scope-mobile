@@ -249,6 +249,50 @@ class RelaySyncClientTest {
     }
 
     @Test(timeout = 15_000)
+    fun `relay ack never exceeds the delivered batch when local sync is ahead`() {
+        val store = InMemorySyncStore()
+        val local = SyncEndpoint(
+            kind = SyncTransportKind.LOCAL_SCOOTER,
+            host = "192.168.29.93",
+            port = SyncEndpoint.LOCAL_SYNC_PORT,
+            tls = false,
+            apiKey = "secret-key",
+        )
+        val relay = SyncEndpoint(
+            kind = SyncTransportKind.RELAY,
+            host = "95.135.166.158",
+            port = 50051,
+            tls = false,
+        )
+
+        // Local session stores seq 1-3 and acks 3 (shared durable watermark).
+        relayTest(
+            FakePhoneRelay(listOf(batchDelivery(1, 2, 3)), closeAfterAcks = 1),
+            store,
+        ) { fake, _, client, channel ->
+            GrpcRelayTransport(channel).connect().use { client.runSession(it, local) }
+            assertEquals(listOf(3L), fake.acks.map { it.throughSequence })
+        }
+
+        // Relay session redelivers the old duplicate batch ending at 2 while
+        // the durable watermark is already 3 (ahead of it), then delivers 4.
+        // The relay must be acked 2 for the duplicate — never 3, which is
+        // past what it has delivered (its ceiling) and would be rejected —
+        // and ack 4 once that batch lands.
+        relayTest(
+            FakePhoneRelay(listOf(batchDelivery(2), batchDelivery(4)), closeAfterAcks = 2),
+            store,
+        ) { fake, _, client, channel ->
+            GrpcRelayTransport(channel).connect().use { client.runSession(it, relay) }
+
+            assertEquals(listOf(2L, 4L), fake.acks.map { it.throughSequence })
+            assertEquals(4L, store.watermark(scooter.bytes))
+            assertEquals(4, store.storedCount())
+            assertEquals(1, client.status.value.duplicates)
+        }
+    }
+
+    @Test(timeout = 15_000)
     fun `undecodable batch is not acknowledged`() {
         val broken = PhoneDelivery.newBuilder()
             .setBatch(

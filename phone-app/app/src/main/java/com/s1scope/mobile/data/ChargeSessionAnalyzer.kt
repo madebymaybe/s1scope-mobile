@@ -43,19 +43,22 @@ data class ChargeSession(
 /**
  * Segments the synced record stream into charging sessions.
  *
- * A sample counts as charging when the charger output current is positive or,
- * failing that, the pack current is positive (the protocol's sign
- * convention: positive = charging). A run ends when charging has been absent
- * for [IDLE_END_MS] or when the next charging sample is more than
- * [MAX_SAMPLE_GAP_MS] later (the gap is not bridged: integrating across it
- * would invent energy). Runs shorter than [MIN_DURATION_MS] or with less than
- * [MIN_ENERGY_WH] integrated energy are dropped as noise.
+ * The scooter's sampler is delta-encoded with periodic full refreshes: most
+ * records omit current/voltage/speed/temperature and only one full record every
+ * ~10 minutes carries them. Within each timed run those fields are therefore
+ * forward-filled from the last fresh reading (reset across a gap/clock
+ * boundary), exactly like [BatteryHealthEstimator]. A sample counts as
+ * charging when its effective pack current is positive and its effective
+ * speed is stationary (0.0); raw positive current while riding is regen, not
+ * charging. A run ends after [IDLE_END_MS] without charging; gaps larger than
+ * [MAX_SAMPLE_GAP_MS] are not bridged. Runs shorter than [MIN_DURATION_MS] or
+ * with less than [MIN_ENERGY_WH] integrated energy are dropped as noise.
  *
  * Pure JVM: deterministic, no Android types, unit-testable.
  */
 object ChargeSessionAnalyzer {
     /** Larger gaps are not bridged when integrating or grouping. */
-    const val MAX_SAMPLE_GAP_MS = 10 * 60_000L
+    const val MAX_SAMPLE_GAP_MS = 15 * 60_000L
 
     /** How long charging must be absent before a run is closed. */
     const val IDLE_END_MS = 5 * 60_000L
@@ -66,10 +69,24 @@ object ChargeSessionAnalyzer {
     /** Sessions integrating less energy than this are not sessions. */
     const val MIN_ENERGY_WH = 1.0
 
+    private data class EffectiveSample(
+        val input: SyncedSample,
+        val batteryCurrentA: Double?,
+        val chargingCurrentA: Double?,
+        val chargingVoltageV: Double?,
+        val packTemperatureC: Double?,
+        val speedKmh: Double?,
+    )
+
     fun analyze(samples: List<SyncedSample>): List<ChargeSession> {
-        val ordered = samples.sortedWith(compareBy({ it.recordedAt }, { it.sequence }))
+        val ordered = samples
+            .sortedWith(compareBy({ it.recordedAt }, { it.sequence }))
+            .distinctBy { it.sequence }
+        if (ordered.isEmpty()) return emptyList()
+
+        val effective = forwardFill(ordered)
         val sessions = mutableListOf<ChargeSession>()
-        val run = mutableListOf<SyncedSample>()
+        val run = mutableListOf<EffectiveSample>()
         var lastChargingAt = 0L
 
         fun flush() {
@@ -78,14 +95,18 @@ object ChargeSessionAnalyzer {
             run.clear()
         }
 
-        for (sample in ordered) {
-            if (isCharging(sample)) {
-                if (run.isNotEmpty() && sample.recordedAt - lastChargingAt > MAX_SAMPLE_GAP_MS) {
+        for (sample in effective) {
+            if (isChargingEffective(sample)) {
+                if (run.isNotEmpty() &&
+                    sample.input.recordedAt - lastChargingAt > MAX_SAMPLE_GAP_MS
+                ) {
                     flush()
                 }
                 run += sample
-                lastChargingAt = sample.recordedAt
-            } else if (run.isNotEmpty() && sample.recordedAt - lastChargingAt > IDLE_END_MS) {
+                lastChargingAt = sample.input.recordedAt
+            } else if (run.isNotEmpty() &&
+                sample.input.recordedAt - lastChargingAt > IDLE_END_MS
+            ) {
                 flush()
             }
         }
@@ -94,22 +115,63 @@ object ChargeSessionAnalyzer {
     }
 
     /**
-     * Charging: current flowing into the pack while the scooter stands still.
-     *
-     * Neither current field alone is enough on this scooter. `chargingCurrentA`
-     * mirrors the pack current and is positive during regenerative braking
-     * while riding (observed: many tiny bogus "sessions" throughout the day at
-     * 4-50 km/h), and pack current is positive for regen too. Requiring
-     * speed exactly 0.0 excludes riding; an unknown speed is never trusted.
+     * Forward-fills the delta-encoded telemetry fields across intermediate
+     * records. A fresh reading always wins; a gap or clock step resets the
+     * fill so stale values never leak across a hole.
+     */
+    private fun forwardFill(ordered: List<SyncedSample>): List<EffectiveSample> {
+        var batteryCurrent: Double? = null
+        var chargingCurrent: Double? = null
+        var chargingVoltage: Double? = null
+        var packTemperature: Double? = null
+        var speed: Double? = null
+        var previous: SyncedSample? = null
+
+        return ordered.map { sample ->
+            val prev = previous
+            val dtMs = prev?.let { sample.recordedAt - it.recordedAt }
+            if (prev != null && (dtMs == null || dtMs <= 0L || dtMs > MAX_SAMPLE_GAP_MS)) {
+                batteryCurrent = null
+                chargingCurrent = null
+                chargingVoltage = null
+                packTemperature = null
+                speed = null
+            }
+            sample.batteryCurrentA?.takeIf { it.isFinite() }?.let { batteryCurrent = it }
+            sample.chargingCurrentA?.takeIf { it.isFinite() }?.let { chargingCurrent = it }
+            sample.chargingVoltageV?.takeIf { it.isFinite() && it > 0.0 }
+                ?.let { chargingVoltage = it }
+            sample.packTemperatureC?.takeIf { it.isFinite() }?.let { packTemperature = it }
+            sample.speedKmh?.takeIf { it.isFinite() }?.let { speed = it }
+            previous = sample
+            EffectiveSample(
+                input = sample,
+                batteryCurrentA = batteryCurrent,
+                chargingCurrentA = chargingCurrent,
+                chargingVoltageV = chargingVoltage,
+                packTemperatureC = packTemperature,
+                speedKmh = speed,
+            )
+        }
+    }
+
+    private fun isChargingEffective(sample: EffectiveSample): Boolean {
+        val packCurrent = sample.batteryCurrentA
+        return packCurrent != null && packCurrent > 0.0 && sample.speedKmh == 0.0
+    }
+
+    /**
+     * Raw single-sample check used by tests/callers that have a full record:
+     * positive pack current while stationary.
      */
     fun isCharging(sample: SyncedSample): Boolean {
         val packCurrent = sample.batteryCurrentA
         return packCurrent != null && packCurrent > 0.0 && sample.speedKmh == 0.0
     }
 
-    private fun summarize(run: List<SyncedSample>): ChargeSession? {
-        val first = run.first()
-        val last = run.last()
+    private fun summarize(run: List<EffectiveSample>): ChargeSession? {
+        val first = run.first().input
+        val last = run.last().input
         if (last.recordedAt - first.recordedAt < MIN_DURATION_MS) return null
 
         var energyWh = 0.0
@@ -117,7 +179,7 @@ object ChargeSessionAnalyzer {
         for (index in 1 until run.size) {
             val a = run[index - 1]
             val b = run[index]
-            val dtMs = b.recordedAt - a.recordedAt
+            val dtMs = b.input.recordedAt - a.input.recordedAt
             if (dtMs <= 0L || dtMs > MAX_SAMPLE_GAP_MS) continue
             val va = a.chargingVoltageV ?: continue
             val vb = b.chargingVoltageV ?: continue
@@ -136,8 +198,9 @@ object ChargeSessionAnalyzer {
             startedAtMs = first.recordedAt,
             endedAtMs = last.recordedAt,
             sampleCount = run.size,
-            startBatteryPercent = run.firstNotNullOfOrNull { it.batteryPercent },
-            endBatteryPercent = run.lastOrNull { it.batteryPercent != null }?.batteryPercent,
+            startBatteryPercent = run.firstNotNullOfOrNull { it.input.batteryPercent },
+            endBatteryPercent = run.lastOrNull { it.input.batteryPercent != null }
+                ?.input?.batteryPercent,
             energyWh = sessionEnergyWh,
             temperatureMinC = temperatures.minOrNull(),
             temperatureMaxC = temperatures.maxOrNull(),

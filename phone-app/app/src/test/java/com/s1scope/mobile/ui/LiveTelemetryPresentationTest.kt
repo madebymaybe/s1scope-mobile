@@ -396,7 +396,7 @@ class LiveTelemetryPresentationTest {
         assertEquals(DisplayedTelemetrySource.LIVE_STREAM, displayed.source)
         val state = displayed.state!!
         assertTrue(ScooterLocationUri.hasFix(state.latitude, state.longitude))
-        val rows = locationItems(state)
+        val rows = locationItems(state, showAdvanced = true)
         assertEquals("51.507400", rows.first { it.first == "Latitude" }.second)
         assertEquals("-0.127800", rows.first { it.first == "Longitude" }.second)
         assertEquals("gps", rows.first { it.first == "Provider" }.second)

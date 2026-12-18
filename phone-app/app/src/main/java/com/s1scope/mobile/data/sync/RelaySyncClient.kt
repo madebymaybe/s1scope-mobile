@@ -706,6 +706,10 @@ class RelaySyncClient(
         // what is acked, so a redelivery after a transport switch is acked
         // (idempotently) only after it is stored/deduped again.
         val acked = HashMap<String, Long>()
+        // Highest last_sequence this endpoint has delivered on this stream,
+        // per scooter. Mirrors the relay's delivered ceiling (the MAX over
+        // its deliveries table), so acks never pass what it has sent here.
+        val deliveredCeiling = HashMap<String, Long>()
 
         update { it.copy(phase = SyncPhase.AUTHENTICATING, connected = false) }
 
@@ -751,7 +755,7 @@ class RelaySyncClient(
                         PhoneDelivery.DeliveryCase.CHALLENGE -> challenge.complete(delivery.challenge)
 
                         PhoneDelivery.DeliveryCase.BATCH ->
-                            handleBatch(delivery.batch, connection, acked)
+                            handleBatch(delivery.batch, connection, acked, deliveredCeiling)
 
                         PhoneDelivery.DeliveryCase.GAP -> handleGap(delivery.gap)
 
@@ -800,6 +804,7 @@ class RelaySyncClient(
         batch: EncryptedBatch,
         connection: RelayConnection,
         acked: MutableMap<String, Long>,
+        deliveredCeiling: MutableMap<String, Long>,
     ) {
         val records = try {
             EnvelopeDecoder.decode(batch)
@@ -833,19 +838,40 @@ class RelaySyncClient(
             )
         }
 
+        // Track this endpoint's delivered ceiling before acking: the relay
+        // records MAX(last_sequence) over everything it has sent, including
+        // out-of-order batches, so a hole-filling batch may legitimately ack
+        // up to an earlier batch's last sequence.
+        val batchScooterKey = Hex.encode(batch.scooterId.toByteArray())
+        deliveredCeiling[batchScooterKey] = max(
+            deliveredCeiling[batchScooterKey] ?: 0L,
+            batch.lastSequence,
+        )
+
         for (watermark in result.watermarks) {
             val key = Hex.encode(watermark.scooterId)
-            if (watermark.throughSequence <= (acked[key] ?: 0L)) continue
-            connection.send(storedAckFrame(watermark))
-            acked[key] = watermark.throughSequence
+            // The durable watermark is global across transports and may be
+            // ahead of what this endpoint has delivered (records stored via
+            // local sync while the relay still holds old batches). The relay
+            // only accepts acks up to its delivered ceiling, so clamp the ack
+            // to this stream's ceiling; it catches up as newer batches are
+            // delivered. Acking past the ceiling is rejected as invalid_ack
+            // and kills the session.
+            val ceiling = deliveredCeiling[key] ?: watermark.throughSequence
+            val ackThrough = minOf(watermark.throughSequence, ceiling)
+            if (ackThrough <= (acked[key] ?: 0L)) continue
+            connection.send(
+                storedAckFrame(ScooterWatermark(watermark.scooterId, ackThrough))
+            )
+            acked[key] = ackThrough
             AppLog.d(
                 TAG,
-                "ack scooter=${key.take(8)}… through=${watermark.throughSequence}",
+                "ack scooter=${key.take(8)}… through=$ackThrough",
             )
             update {
                 it.copy(
                     acksSent = it.acksSent + 1,
-                    lastThroughSequence = max(it.lastThroughSequence, watermark.throughSequence),
+                    lastThroughSequence = max(it.lastThroughSequence, ackThrough),
                 )
             }
         }

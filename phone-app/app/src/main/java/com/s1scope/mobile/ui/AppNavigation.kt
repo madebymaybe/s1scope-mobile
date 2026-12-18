@@ -4,7 +4,7 @@ import com.s1scope.mobile.data.AutoConnectDecision
 
 /** Top-level destinations of the app. */
 enum class AppScreen {
-    CONNECT, TELEMETRY, HISTORY, CHARGE_HISTORY, RIDE_DETAIL, SYNCED_DETAIL, RELAY
+    CONNECT, TELEMETRY, HISTORY, CHARGE_HISTORY, RIDE_DETAIL, SYNCED_DETAIL, RELAY, BACKUP
 }
 
 /**
@@ -43,9 +43,19 @@ fun backTarget(
         AppScreen.CHARGE_HISTORY -> AppScreen.HISTORY
         AppScreen.RIDE_DETAIL -> AppScreen.HISTORY
         AppScreen.SYNCED_DETAIL -> AppScreen.HISTORY
-        AppScreen.RELAY -> home
+        // Backup and Connection settings both live inside Settings now.
+        AppScreen.BACKUP -> AppScreen.CONNECT
+        AppScreen.RELAY -> AppScreen.CONNECT
     }
 }
+
+/**
+ * Back destination for the Settings/connection screen itself. For a paired
+ * user Settings is opened from Home, so system Back returns Home instead of
+ * exiting the app; first-run setup has no destination.
+ */
+fun connectionBackTarget(setupComplete: Boolean): AppScreen? =
+    if (setupComplete) AppScreen.TELEMETRY else null
 
 /**
  * First screen shown when the app opens.

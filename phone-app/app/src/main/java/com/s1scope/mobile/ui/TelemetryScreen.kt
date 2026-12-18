@@ -3,22 +3,37 @@ package com.s1scope.mobile.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -28,11 +43,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,9 +57,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.ble.BlePermissions
+import com.s1scope.mobile.ble.BleUnlockProgress
 import com.s1scope.mobile.data.ScooterLocationUri
 import com.s1scope.mobile.data.ScooterState
 import com.s1scope.mobile.log.AppLog
+import com.s1scope.mobile.ui.theme.NightDash
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -50,7 +70,6 @@ import kotlinx.coroutines.delay
 fun TelemetryScreen(
     viewModel: AppViewModel,
     onHistory: () -> Unit,
-    onRelay: () -> Unit,
     onSettings: () -> Unit,
 ) {
     // Polling runs in-process while the app is open; resuming only re-arms
@@ -59,130 +78,321 @@ fun TelemetryScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.startPolling()
     }
+    var showEstimatedSoHInfo by rememberSaveable { mutableStateOf(false) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Live telemetry") },
-                actions = {
-                    TextButton(onClick = onSettings) { Text("Settings") }
-                    TextButton(onClick = onHistory) { Text("History") }
-                    TextButton(onClick = onRelay) { Text("Relay") }
-                    TextButton(onClick = { viewModel.disconnect() }) { Text("Disconnect") }
-                },
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Live telemetry") },
+                )
+            },
+        ) { padding ->
+            // Ephemeral live-stream sample (local sync endpoint or relay), layered
+            // under a fresh LAN poll by selectDisplayedTelemetry: fresh LAN wins,
+            // else a fresh live-stream sample (received/sent within the 15s
+            // window) is shown — location included — else last-known LAN values.
+            // Live-stream samples are display-only: nothing here records them.
+            val liveTelemetry by viewModel.latestLiveState.collectAsState()
+            // Freshness transitions exactly once, at a window boundary: refresh
+            // the clock when a poll or a live frame lands, then sleep in a single
+            // delay until the earliest expiry (LAN grace or live-stream window)
+            // instead of ticking every second. When the live-stream sample ages
+            // out its wake recomputes the displayed source back to last-known LAN.
+            var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+            val lastPollAt = viewModel.lastPollAt
+            LaunchedEffect(lastPollAt, liveTelemetry?.receivedAtMillis, liveTelemetry?.sentAtMillis) {
+                val now = System.currentTimeMillis()
+                nowMillis = now
+                val waitMs = nextFreshnessTransitionDelayMillis(lastPollAt, liveTelemetry, now)
+                    ?: return@LaunchedEffect
+                delay(waitMs)
+                nowMillis = System.currentTimeMillis()
+            }
+            // The tick above is only refreshed by the effect *after* this
+            // composition, so a poll/frame that landed after the last tick
+            // would be judged against an older now for one frame (the
+            // ~25ms pill flicker on every poll). Judge this composition
+            // against a now that is never older than the samples it carries
+            // — derived in-composition from the sample times themselves, no
+            // tick loop. The scooter's sent_at is excluded on purpose (its
+            // clock skew must not age out the receive window; see
+            // effectiveFreshnessNowMillis); the freshness functions also
+            // clamp negative ages, so this and those agree.
+            val effectiveNowMillis = effectiveFreshnessNowMillis(
+                nowMillis = nowMillis,
+                lastPollAtMillis = lastPollAt,
+                liveReceivedAtMillis = liveTelemetry?.receivedAtMillis,
             )
-        },
-    ) { padding ->
-        // Ephemeral live-stream sample (local sync endpoint or relay), layered
-        // under a fresh LAN poll by selectDisplayedTelemetry: fresh LAN wins,
-        // else a fresh live-stream sample (received/sent within the 15s
-        // window) is shown — location included — else last-known LAN values.
-        // Live-stream samples are display-only: nothing here records them.
-        val liveTelemetry by viewModel.latestLiveState.collectAsState()
-        // Freshness transitions exactly once, at a window boundary: refresh
-        // the clock when a poll or a live frame lands, then sleep in a single
-        // delay until the earliest expiry (LAN grace or live-stream window)
-        // instead of ticking every second. When the live-stream sample ages
-        // out its wake recomputes the displayed source back to last-known LAN.
-        var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
-        val lastPollAt = viewModel.lastPollAt
-        LaunchedEffect(lastPollAt, liveTelemetry?.receivedAtMillis, liveTelemetry?.sentAtMillis) {
-            val now = System.currentTimeMillis()
-            nowMillis = now
-            val waitMs = nextFreshnessTransitionDelayMillis(lastPollAt, liveTelemetry, now)
-                ?: return@LaunchedEffect
-            delay(waitMs)
-            nowMillis = System.currentTimeMillis()
-        }
-        // The tick above is only refreshed by the effect *after* this
-        // composition, so a poll/frame that landed after the last tick
-        // would be judged against an older now for one frame (the
-        // ~25ms pill flicker on every poll). Judge this composition
-        // against a now that is never older than the samples it carries
-        // — derived in-composition from the sample times themselves, no
-        // tick loop. The scooter's sent_at is excluded on purpose (its
-        // clock skew must not age out the receive window; see
-        // effectiveFreshnessNowMillis); the freshness functions also
-        // clamp negative ages, so this and those agree.
-        val effectiveNowMillis = effectiveFreshnessNowMillis(
-            nowMillis = nowMillis,
-            lastPollAtMillis = lastPollAt,
-            liveReceivedAtMillis = liveTelemetry?.receivedAtMillis,
-        )
-        val displayedTelemetry = selectDisplayedTelemetry(
-            lanState = viewModel.scooterState,
-            lanLastPollAtMillis = lastPollAt,
-            nowMillis = effectiveNowMillis,
-            liveTelemetry = liveTelemetry,
-            lastPollFailed = viewModel.lastPollFailed,
-        )
-        val state = displayedTelemetry.state
-        LazyColumn(
-            modifier = Modifier.padding(padding).fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            // Stable keys: a new ScooterState lands every ~2s poll, and the
-            // "Updated" tick lands in between. Without keys LazyColumn
-            // re-measures/re-lays items by position on every such change
-            // (the visible flicker/jump); with keys each card keeps its
-            // identity and only its content recomposes.
-            item(key = "connection") {
-                ConnectionCard(viewModel, displayedTelemetry, effectiveNowMillis)
-            }
-            // No idle ride card: the scooter caches rides driven while the
-            // phone is away, so an active local ride is the only state that
-            // needs a card (see rideStatusPresentation).
-            rideStatusPresentation(
-                rideActive = viewModel.rideActive,
-                sampleCount = viewModel.rideSampleCount,
-                distanceKm = viewModel.rideDistanceKm,
-            )?.let { presentation ->
-                item(key = "ride") {
-                    RideCard(
-                        presentation = presentation,
-                        onStopRide = { viewModel.stopRide() },
-                    )
-                }
-            }
-            if (state == null) {
-                item(key = "waiting") {
-                    SectionCard("Waiting") {
-                        Text(
-                            "Waiting for scooter data… Live values appear here as " +
-                                "soon as the scooter reports; away from home, relay " +
-                                "sync keeps history up to date meanwhile.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            val displayedTelemetry = selectDisplayedTelemetry(
+                lanState = viewModel.scooterState,
+                lanLastPollAtMillis = lastPollAt,
+                nowMillis = effectiveNowMillis,
+                liveTelemetry = liveTelemetry,
+                lastPollFailed = viewModel.lastPollFailed,
+            )
+            val state = displayedTelemetry.state
+            val showAdvanced = viewModel.advancedDetailsEnabled
+            val visibleFaults = unignoredFaults(
+                state?.faults.orEmpty(),
+                viewModel.ignoredFaults,
+            )
+            val estimatedSoH = estimatedBatteryHealth(
+                viewModel.batteryHealthEstimates,
+                viewModel.packCapacityWh,
+            ).sohPercent
+            LazyColumn(
+                modifier = Modifier.padding(padding).fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    top = 16.dp,
+                    end = 16.dp,
+                    bottom = 104.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Stable keys: a new ScooterState lands every ~2s poll, and the
+                // "Updated" tick lands in between. Without keys LazyColumn
+                // re-measures/re-lays items by position on every such change
+                // (the visible flicker/jump); with keys each card keeps its
+                // identity and only its content recomposes.
+                if (visibleFaults.isNotEmpty()) {
+                    item(key = "faults") {
+                        FaultAlertBar(
+                            faults = visibleFaults,
+                            onIgnore = { viewModel.ignoreFaults(visibleFaults) },
                         )
                     }
                 }
+                item(key = "connection") {
+                    ConnectionCard(viewModel, displayedTelemetry, effectiveNowMillis)
+                }
+                // No idle ride card: the scooter caches rides driven while the
+                // phone is away, so an active local ride is the only state that
+                // needs a card (see rideStatusPresentation).
+                rideStatusPresentation(
+                    rideActive = viewModel.rideActive,
+                    sampleCount = viewModel.rideSampleCount,
+                    distanceKm = viewModel.rideDistanceKm,
+                )?.let { presentation ->
+                    item(key = "ride") {
+                        RideCard(
+                            presentation = presentation,
+                            onStopRide = { viewModel.stopRide() },
+                        )
+                    }
+                }
+                if (state == null) {
+                    item(key = "waiting") {
+                        SectionCard("Waiting") {
+                            Text(
+                                "Waiting for scooter data… Live values appear here as " +
+                                    "soon as the scooter reports; away from home, relay " +
+                                    "sync keeps history up to date meanwhile.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else {
+                    // remember(state): between polls (e.g. a freshness-only
+                    // recomposition, or the Updated-time text changing) the
+                    // state instance is unchanged and the row lists are not
+                    // rebuilt/relaid out; on a new poll they rebuild once.
+                    item(key = "overview") { OverviewCard(state) }
+                    item(key = "location") {
+                        LocationCard(state, showAdvanced = showAdvanced)
+                    }
+                    item(key = "battery") {
+                        val rows = remember(state, estimatedSoH, showAdvanced) {
+                            batteryItems(state, estimatedSoH, showAdvanced)
+                        }
+                        SectionCard("Battery") {
+                            SignalList(
+                                rows,
+                                infoFor = mapOf(
+                                    "Estimated SoH" to { showEstimatedSoHInfo = true },
+                                ),
+                            )
+                        }
+                    }
+                    item(key = "charging") {
+                        val rows = remember(state, showAdvanced) {
+                            chargingItems(state, showAdvanced)
+                        }
+                        SectionCard("Charging") { SignalList(rows) }
+                    }
+                    item(key = "temperatures") {
+                        val rows = remember(state) { temperatureItems(state) }
+                        SectionCard("Temperatures") { SignalList(rows) }
+                    }
+                    if (showAdvanced) {
+                        item(key = "vehicle") {
+                            val rows = remember(state) { vehicleItems(state) }
+                            SectionCard("Vehicle") { SignalList(rows) }
+                        }
+                        item(key = "link") {
+                            val rows = remember(state) { linkItems(state) }
+                            SectionCard("Ride link") { SignalList(rows) }
+                        }
+                    }
+                }
+            }
+        }
+        FloatingNavPills(
+            viewModel = viewModel,
+            onHistory = onHistory,
+            onSettings = onSettings,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    }
+    if (showEstimatedSoHInfo) {
+        AlertDialog(
+            onDismissRequest = { showEstimatedSoHInfo = false },
+            title = { Text("Estimated SoH") },
+            text = {
+                Text(
+                    "Estimated SoH is calculated on this phone from your synced charge " +
+                        "and discharge sessions by counting current in and out of the pack " +
+                        "(coulomb counting). It needs enough state-of-charge swing and your " +
+                        "configured pack capacity to show a percentage. It is separate from " +
+                        "the BMS-reported SoH."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showEstimatedSoHInfo = false }) { Text("Got it") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun FloatingNavPills(
+    viewModel: AppViewModel,
+    onHistory: () -> Unit,
+    onSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Button(
+            onClick = onHistory,
+            modifier = Modifier.weight(1f).height(52.dp),
+            shape = RoundedCornerShape(50),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ),
+            elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+            contentPadding = PaddingValues(0.dp),
+        ) {
+            Text("History", style = MaterialTheme.typography.labelLarge)
+        }
+        if (viewModel.bleSecretSaved) {
+            HomeBleUnlockButton(viewModel)
+        }
+        Button(
+            onClick = onSettings,
+            modifier = Modifier.weight(1f).height(52.dp),
+            shape = RoundedCornerShape(50),
+            elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+            contentPadding = PaddingValues(0.dp),
+        ) {
+            Text("Settings", style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+private fun HomeBleUnlockButton(viewModel: AppViewModel) {
+    val context = LocalContext.current
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        val required = BlePermissions.requiredForUnlock(Build.VERSION.SDK_INT)
+        if (BlePermissions.missing(context, required).isEmpty()) {
+            viewModel.lockOrUnlockViaBle()
+        } else {
+            viewModel.onBlePermissionsDenied(forProximity = false)
+        }
+    }
+    val progress = viewModel.bleUnlockProgress
+    val busy = progress is BleUnlockProgress.Scanning ||
+        progress is BleUnlockProgress.Connecting ||
+        progress is BleUnlockProgress.Authenticating
+    Button(
+        onClick = {
+            val required = BlePermissions.requiredForUnlock(Build.VERSION.SDK_INT)
+            val missing = BlePermissions.missing(context, required)
+            if (missing.isEmpty()) {
+                viewModel.lockOrUnlockViaBle()
             } else {
-                // remember(state): between polls (e.g. a freshness-only
-                // recomposition, or the Updated-time text changing) the
-                // state instance is unchanged and the row lists are not
-                // rebuilt/relaid out; on a new poll they rebuild once.
-                item(key = "overview") { OverviewCard(state) }
-                item(key = "location") { LocationCard(state) }
-                item(key = "battery") {
-                    val rows = remember(state) { batteryItems(state) }
-                    SectionCard("Battery") { SignalList(rows) }
-                }
-                item(key = "charging") {
-                    val rows = remember(state) { chargingItems(state) }
-                    SectionCard("Charging") { SignalList(rows) }
-                }
-                item(key = "temperatures") {
-                    val rows = remember(state) { temperatureItems(state) }
-                    SectionCard("Temperatures") { SignalList(rows) }
-                }
-                item(key = "vehicle") {
-                    val rows = remember(state) { vehicleItems(state) }
-                    SectionCard("Vehicle") { SignalList(rows) }
-                }
-                item(key = "link") {
-                    val rows = remember(state) { linkItems(state) }
-                    SectionCard("Ride link") { SignalList(rows) }
+                permissionLauncher.launch(missing.toTypedArray())
+            }
+        },
+        enabled = !busy,
+        shape = CircleShape,
+        modifier = Modifier.size(76.dp),
+        elevation = ButtonDefaults.buttonElevation(defaultElevation = 8.dp),
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(24.dp),
+                strokeWidth = 2.dp,
+                color = LocalContentColor.current,
+            )
+        } else {
+            Text(
+                if (viewModel.bleActionIsLock) "Lock" else "Unlock",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FaultAlertBar(faults: List<String>, onIgnore: () -> Unit) {
+    val error = MaterialTheme.colorScheme.error
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        border = BorderStroke(1.dp, error.copy(alpha = 0.65f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                "FAULTS DETECTED",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = error,
+            )
+            Text(
+                faults.joinToString(", "),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(
+                    onClick = onIgnore,
+                    colors = ButtonDefaults.textButtonColors(contentColor = error),
+                ) {
+                    Text("Ignore")
                 }
             }
         }
@@ -274,8 +484,8 @@ private fun ConnectionCard(
         )
     }
     val color = when (presentation.tone) {
-        TelemetryConnectionTone.SUCCESS -> Color(0xFF1B8A5A)
-        TelemetryConnectionTone.WARNING -> Color(0xFFB26A00)
+        TelemetryConnectionTone.SUCCESS -> NightDash.Success
+        TelemetryConnectionTone.WARNING -> NightDash.Warning
         TelemetryConnectionTone.INFO -> MaterialTheme.colorScheme.tertiary
         TelemetryConnectionTone.ERROR -> MaterialTheme.colorScheme.error
     }
@@ -289,31 +499,17 @@ private fun ConnectionCard(
             connectionSync.presentedTransportLabel!!
         else -> ""
     }
-    Card(Modifier.fillMaxWidth()) {
+    DashCard(Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Fixed minimum height + weighted, ellipsised endpoint text:
-            // the pill keeps its size/position and the endpoint can never
-            // push it around or reflow the row when its text changes.
             Row(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusPill(presentation.label, color)
-                if (endpointText.isNotEmpty()) {
-                    Text(
-                        endpointText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.End,
-                    )
-                }
             }
             presentation.detail?.let { detail ->
                 Text(
@@ -324,6 +520,16 @@ private fun ConnectionCard(
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
+                )
+            }
+            if (endpointText.isNotEmpty()) {
+                Text(
+                    endpointText,
+                    style = MaterialTheme.typography.bodySmall
+                        .copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             // Always both texts, single-line, tabular digits: the "Updated"
@@ -381,7 +587,7 @@ private fun ConnectionCard(
  */
 @Composable
 private fun RideCard(presentation: RideStatusPresentation, onStopRide: () -> Unit) {
-    Card(Modifier.fillMaxWidth()) {
+    DashCard(Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -420,7 +626,7 @@ private fun RideCard(presentation: RideStatusPresentation, onStopRide: () -> Uni
  * gesture area.
  */
 @Composable
-private fun LocationCard(state: ScooterState) {
+private fun LocationCard(state: ScooterState, showAdvanced: Boolean) {
     val context = LocalContext.current
     // Keyed on the fix fields, not the state instance: a fresh ScooterState
     // lands every poll/frame, but the map only needs a new fix object when
@@ -446,17 +652,15 @@ private fun LocationCard(state: ScooterState) {
         }
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    DashCard(Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                "Location",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+                "LOCATION",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
             )
             if (!hasFix) {
                 Text(
@@ -472,7 +676,7 @@ private fun LocationCard(state: ScooterState) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                val rows = remember(state) { locationItems(state) }
+                val rows = remember(state, showAdvanced) { locationItems(state, showAdvanced) }
                 SignalList(rows)
                 Button(
                     onClick = { openInMaps() },
@@ -488,37 +692,103 @@ private fun LocationCard(state: ScooterState) {
 
 @Composable
 private fun OverviewCard(state: ScooterState) {
-    Card(Modifier.fillMaxWidth()) {
+    val charging = state.charging == true
+    val lockValue = when (state.locked) {
+        true -> "Locked"
+        false -> "Unlocked"
+        null -> "–"
+    }
+    val lockColor = when (state.locked) {
+        true -> MaterialTheme.colorScheme.tertiary
+        false -> MaterialTheme.colorScheme.primary
+        null -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    DashCard(Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Row(Modifier.fillMaxWidth()) {
-                MetricTile(
-                    label = "Speed",
-                    value = state.speedKmh?.let(::wholeNumber) ?: "–",
-                    unit = "km/h",
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = "Battery",
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                HeroMetric(
+                    label = "BATTERY",
                     value = state.batteryPercent?.let(::wholeNumber) ?: "–",
                     unit = "%",
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                )
+                HeroMetric(
+                    label = "LOCK",
+                    value = lockValue,
+                    unit = "",
+                    valueColor = lockColor,
                     modifier = Modifier.weight(1f),
                 )
             }
-            Row(Modifier.fillMaxWidth()) {
-                MetricTile(
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                CompactMetric(
                     label = "Range",
                     value = state.rangeKm?.let(::oneDecimal) ?: "–",
                     unit = "km",
                     modifier = Modifier.weight(1f),
                 )
-                MetricTile(
+                CompactMetric(
                     label = "Odometer",
                     value = state.odometerKm?.let(::wholeNumber) ?: "–",
                     unit = "km",
                     modifier = Modifier.weight(1f),
+                )
+            }
+            if (charging) {
+                StatusPill("Charging", NightDash.Success)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroMetric(
+    label: String,
+    value: String,
+    unit: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                value,
+                style = if (value.length <= 4) {
+                    MaterialTheme.typography.displaySmall
+                } else {
+                    MaterialTheme.typography.headlineMedium
+                },
+                fontWeight = FontWeight.Bold,
+                color = valueColor,
+                maxLines = 1,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (unit.isNotEmpty()) {
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    unit,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 7.dp),
                 )
             }
         }
@@ -526,7 +796,7 @@ private fun OverviewCard(state: ScooterState) {
 }
 
 @Composable
-private fun MetricTile(
+private fun CompactMetric(
     label: String,
     value: String,
     unit: String,
@@ -541,7 +811,7 @@ private fun MetricTile(
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
                 value,
-                style = MaterialTheme.typography.headlineMedium,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
             )
             Spacer(Modifier.width(4.dp))
@@ -549,7 +819,7 @@ private fun MetricTile(
                 unit,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 4.dp),
+                modifier = Modifier.padding(bottom = 2.dp),
             )
         }
     }

@@ -20,11 +20,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -46,18 +49,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.s1scope.mobile.AppViewModel
 import com.s1scope.mobile.ble.BlePermissions
 import com.s1scope.mobile.ble.BleProximityAdvertisingState
 import com.s1scope.mobile.ble.BleUnlockProgress
+import com.s1scope.mobile.data.PairingQr
+import com.s1scope.mobile.data.QrPhotoDecoder
 import com.s1scope.mobile.data.discovery.DiscoveredScooter
+import java.io.File
 
 @Composable
 fun ConnectionScreen(
     viewModel: AppViewModel,
-    onHistory: () -> Unit,
     onRelay: () -> Unit,
+    onBackup: () -> Unit,
     onBack: (() -> Unit)? = null,
     onUnpaired: () -> Unit = {},
 ) {
@@ -70,6 +77,39 @@ fun ConnectionScreen(
     // The default flow is discovery + pairing code; host/port/API-key entry
     // is tucked away behind "Advanced" so the first connection is short.
     var showAdvanced by remember { mutableStateOf(false) }
+    var qrScanError by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val qrScanLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture(),
+    ) { success ->
+        if (!success) return@rememberLauncherForActivityResult
+        val file = File(File(context.cacheDir, "qr"), "pairing-scan.jpg")
+        val pairing = QrPhotoDecoder.decode(file)?.let(PairingQr::parse)
+        if (pairing == null) {
+            qrScanError =
+                "No S1Scope pairing QR found in the photo. Hold the QR flat and try again, " +
+                    "or use manual entry."
+        } else {
+            qrScanError = null
+            viewModel.pairFromQr(pairing.host, pairing.port, pairing.code)
+        }
+    }
+    fun launchQrScan() {
+        qrScanError = null
+        val dir = File(context.cacheDir, "qr").apply { mkdirs() }
+        val file = File(dir, "pairing-scan.jpg")
+        if (file.exists()) file.delete()
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file,
+        )
+        try {
+            qrScanLauncher.launch(uri)
+        } catch (_: Exception) {
+            qrScanError = "Could not open the camera app to scan the pairing QR."
+        }
+    }
 
     Scaffold { padding ->
         Column(
@@ -85,27 +125,54 @@ fun ConnectionScreen(
                 TextButton(onClick = onBack) { Text("Back") }
             }
             Text(
-                "S1 Scope",
+                "S1 SCOPE",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                if (onBack == null) "Connect your scooter" else "Settings",
                 style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                "Read-only telemetry for your S1",
+                if (onBack == null) {
+                    "Read-only telemetry for your S1. Join the scooter's Wi-Fi network once, " +
+                        "then pair with the code on its dash."
+                } else {
+                    "Manage this scooter, display details, BLE unlock and connection settings."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(16.dp))
 
-            Card(Modifier.fillMaxWidth()) {
+            DashCard(Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        "Connect to the scooter",
+                        if (onBack == null) "Step 1 · Pair or connect" else "Connect to the scooter",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
                     )
+                    Button(
+                        onClick = { launchQrScan() },
+                        enabled = !viewModel.isConnecting,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Scan pairing QR")
+                    }
+                    Text(
+                        "Scan the QR shown on the S1Scope Node screen. The app reads it from " +
+                            "a camera photo and connects in one step.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    qrScanError?.let { message ->
+                        CalloutBanner(message, MaterialTheme.colorScheme.error)
+                    }
                     NearbyScooters(viewModel, onUnpaired = onUnpaired)
                     // Collapsed: the pairing code is the whole form (the host
                     // comes from discovery). Advanced: full manual entry.
@@ -199,27 +266,43 @@ fun ConnectionScreen(
                         )
                     }
 
-                    viewModel.connectionError?.let { message ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            shape = RoundedCornerShape(12.dp),
+                    if (onBack == null) {
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top,
                         ) {
-                            Text(
-                                message,
-                                modifier = Modifier.padding(12.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            Checkbox(
+                                checked = viewModel.onboardingUseDeveloperRelay,
+                                onCheckedChange = {
+                                    viewModel.onboardingUseDeveloperRelay = it
+                                },
                             )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Use developer's relay for remote sync",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    "Relay uses TLS and authenticated device streams. Payload-level " +
+                                        "end-to-end encryption is not implemented yet. The scooter " +
+                                        "cannot sync over mobile data for now because Ola blocks " +
+                                        "non-Ola connections; remote relay sync works when the " +
+                                        "scooter is on Wi-Fi.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
 
+                    viewModel.connectionError?.let { message ->
+                        CalloutBanner(message, MaterialTheme.colorScheme.error)
+                    }
+
                     viewModel.healthMessage?.let { message ->
-                        Text(
-                            message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        CalloutBanner(message, MaterialTheme.colorScheme.primary)
                     }
 
                     Button(
@@ -243,6 +326,17 @@ fun ConnectionScreen(
                         }
                     }
 
+                    OutlinedButton(
+                        onClick = { viewModel.disconnect() },
+                        enabled = viewModel.isConnected || viewModel.hasConfiguredSession,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Disconnect")
+                    }
+
                     TextButton(onClick = { showAdvanced = !showAdvanced }) {
                         Text(if (showAdvanced) "Hide manual entry" else "Advanced: manual entry")
                     }
@@ -253,7 +347,7 @@ fun ConnectionScreen(
 
             // The BMS does not report a reliable pack capacity, so Wh/km is
             // only available once the user supplies one here.
-            Card(Modifier.fillMaxWidth()) {
+            DashCard(Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -261,7 +355,7 @@ fun ConnectionScreen(
                     Text(
                         "Ride efficiency",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
                     )
                     OutlinedTextField(
                         value = viewModel.packCapacityWhInput,
@@ -296,21 +390,75 @@ fun ConnectionScreen(
 
             Spacer(Modifier.height(16.dp))
 
+            SectionCard("Display") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Advanced details",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            "Show all telemetry fields on the home screen, including hidden " +
+                                "location, battery, charging, vehicle and ride-link details.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = viewModel.advancedDetailsEnabled,
+                        onCheckedChange = viewModel::updateAdvancedDetailsEnabled,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("History & backup") {
+                Text(
+                    "Back up or restore rides, synced records, gaps and pack capacity.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onBackup,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Backup & restore history")
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("Sync & network") {
+                Text(
+                    "Relay host, local sync preference, phone identity and provisioning.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onRelay,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Connection settings")
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
             BleUnlockSection(viewModel)
 
             Spacer(Modifier.height(8.dp))
 
-            Row(
-                modifier = Modifier.align(Alignment.CenterHorizontally),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TextButton(onClick = onHistory) { Text("Ride history") }
-                TextButton(onClick = onRelay) { Text("Relay sync") }
-            }
-
             Text(
                 "Connection settings are stored on this phone. BLE unlock is experimental " +
-                    "and log-only on the scooter for now (see above).",
+                    "and can actuate the scooter; verify it is parked and in sight first.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -323,14 +471,16 @@ fun ConnectionScreen(
  * proximity advertising toggle. Runtime Bluetooth permissions are requested
  * at the moment of use (unlock tap / toggle on) with the rationale shown in
  * this section; a denial surfaces an honest message and changes nothing.
- * The scooter side must have the matching toggle on and the same secret —
- * and until CAN actuation is wired it only authenticates and logs requests,
- * so a "successful" attempt never means the vehicle unlocked.
+ * The primary path provisions the scooter in one tap over the paired LAN API;
+ * manual secret entry and rotation stay under Advanced.
  */
 @Composable
 private fun BleUnlockSection(viewModel: AppViewModel) {
     val context = LocalContext.current
     var pendingForProximity by remember { mutableStateOf<Boolean?>(null) }
+    var showBleAdvanced by remember { mutableStateOf(false) }
+    var showBleSetupDialog by remember { mutableStateOf(false) }
+    var setupProximity by remember { mutableStateOf(false) }
 
     fun runGranted(forProximity: Boolean) {
         if (forProximity) viewModel.setBleProximityAdvertising(true)
@@ -381,7 +531,7 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
         viewModel.hostInput.isNotBlank() && viewModel.apiKeyInput.isNotBlank()
     val proximityState by viewModel.bleProximityStatus.collectAsState()
 
-    Card(Modifier.fillMaxWidth()) {
+    DashCard(Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -389,24 +539,78 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
             Text(
                 "BLE unlock (experimental)",
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
             )
             Text(
-                "The matching toggles and the same BLE secret must be set on the scooter. " +
-                    "Vehicle actuation is log-only until CAN unlock is wired: a successful " +
-                    "request is authenticated and logged by the scooter, but the vehicle is " +
-                    "not unlocked.",
+                "Experimental: a successful request sends a lock/unlock command to the " +
+                    "scooter. Keep the scooter parked and in sight for first use. Bluetooth " +
+                    "permission is asked only when you use it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                "Bluetooth permission (and Location on Android 11 and older, for BLE " +
-                    "scanning) is asked for only when you tap Unlock or turn on proximity " +
-                    "advertising.",
+                if (viewModel.bleSecretSaved) {
+                    "BLE unlock is ready on this phone."
+                } else {
+                    "BLE unlock is not set up yet."
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (viewModel.bleSecretSaved) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
             )
-
+            Button(
+                onClick = { showBleSetupDialog = true },
+                enabled = hasLanConnectionSettings && !viewModel.isSettingUpBle &&
+                    !viewModel.isFetchingBleSecret,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (viewModel.isSettingUpBle) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Setting up…")
+                } else {
+                    Text(
+                        if (viewModel.bleSecretSaved) {
+                            "Re-set up BLE unlock"
+                        } else {
+                            "Set up BLE unlock"
+                        },
+                    )
+                }
+            }
+            when {
+                viewModel.bleSecretFetchError != null -> CalloutBanner(
+                    viewModel.bleSecretFetchError.orEmpty(),
+                    MaterialTheme.colorScheme.error,
+                )
+                viewModel.bleSecretFetchMessage != null -> CalloutBanner(
+                    viewModel.bleSecretFetchMessage.orEmpty(),
+                    MaterialTheme.colorScheme.primary,
+                )
+                !hasLanConnectionSettings && !viewModel.isSettingUpBle -> Text(
+                    "Pair with the scooter over LAN first, then set up BLE unlock from here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> Unit
+            }
+            TextButton(onClick = { showBleAdvanced = !showBleAdvanced }) {
+                Text(
+                    if (showBleAdvanced) {
+                        "Hide manual BLE settings"
+                    } else {
+                        "Advanced: manual BLE settings"
+                    }
+                )
+            }
+            if (showBleAdvanced) {
             OutlinedTextField(
                 value = viewModel.bleSecretInput,
                 onValueChange = viewModel::onBleSecretInputChange,
@@ -450,7 +654,8 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
 
             Button(
                 onClick = viewModel::fetchBleSecretFromScooter,
-                enabled = hasLanConnectionSettings && !viewModel.isFetchingBleSecret,
+                enabled = hasLanConnectionSettings && !viewModel.isFetchingBleSecret &&
+                    !viewModel.isSettingUpBle,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (viewModel.isFetchingBleSecret) {
@@ -465,27 +670,6 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
                     Text("Fetch secret from scooter (LAN)")
                 }
             }
-            when {
-                viewModel.bleSecretFetchError != null -> Text(
-                    viewModel.bleSecretFetchError.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                viewModel.bleSecretFetchMessage != null -> Text(
-                    viewModel.bleSecretFetchMessage.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                !hasLanConnectionSettings && !viewModel.isFetchingBleSecret -> Text(
-                    "Fill the scooter host and API key in the connection settings above " +
-                        "(or pair first) to fetch the secret over the LAN. Manual paste " +
-                        "above still works.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                else -> Unit
-            }
-
             Button(
                 onClick = { requestPermissionsThenRun(forProximity = false) },
                 enabled = viewModel.bleSecretSaved && !unlockBusy,
@@ -532,6 +716,7 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
                 }
                 else -> Unit
             }
+            } // showBleAdvanced
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -539,6 +724,7 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
             ) {
                 Switch(
                     checked = viewModel.bleProximityEnabled,
+                    enabled = viewModel.bleSecretSaved,
                     onCheckedChange = { enabled ->
                         if (enabled) {
                             requestPermissionsThenRun(forProximity = true)
@@ -594,6 +780,47 @@ private fun BleUnlockSection(viewModel: AppViewModel) {
             }
         }
     }
+    if (showBleSetupDialog) {
+        AlertDialog(
+            onDismissRequest = { showBleSetupDialog = false },
+            title = { Text("Set up BLE unlock?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "This asks the scooter to create or reuse its BLE secret and enable " +
+                            "connection unlock from this phone. Unlocking is experimental and " +
+                            "can actuate the scooter; keep it parked and in sight for first use."
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Switch(
+                            checked = setupProximity,
+                            onCheckedChange = { setupProximity = it },
+                        )
+                        Text(
+                            "Also enable proximity unlock on the scooter",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBleSetupDialog = false
+                        viewModel.setupBleUnlock(setupProximity)
+                    },
+                ) {
+                    Text("Set up")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBleSetupDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 /**
@@ -647,29 +874,48 @@ private fun NearbyScooters(viewModel: AppViewModel, onUnpaired: () -> Unit) {
                 onDismissRequest = { showUnpairDialog = false },
                 title = { Text("Unpair this scooter?") },
                 text = {
-                    Text(
-                        "The app forgets the saved connection and the BLE secret, and the " +
-                            "setup menu is shown again. Choose whether to keep the ride and " +
-                            "charge history on this phone."
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "The app forgets the saved connection and BLE secret, and the " +
+                                "setup screen returns."
+                        )
+                        Text(
+                            "Keep history: rides, synced records and charging history stay " +
+                                "on this phone.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            "Delete history: removes all rides, synced records and charging " +
+                                "history from this phone. This cannot be undone.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 },
                 confirmButton = {
-                    TextButton(
+                    Button(
                         onClick = {
                             showUnpairDialog = false
                             viewModel.unpairScooter(deleteHistory = false)
                             onUnpaired()
                         }
-                    ) { Text("Unpair, keep history") }
+                    ) { Text("Keep history & unpair") }
                 },
                 dismissButton = {
-                    TextButton(
-                        onClick = {
-                            showUnpairDialog = false
-                            viewModel.unpairScooter(deleteHistory = true)
-                            onUnpaired()
-                        }
-                    ) { Text("Unpair and delete history") }
+                    Row {
+                        TextButton(onClick = { showUnpairDialog = false }) { Text("Cancel") }
+                        TextButton(
+                            onClick = {
+                                showUnpairDialog = false
+                                viewModel.unpairScooter(deleteHistory = true)
+                                onUnpaired()
+                            },
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                        ) { Text("Delete history") }
+                    }
                 },
             )
         }

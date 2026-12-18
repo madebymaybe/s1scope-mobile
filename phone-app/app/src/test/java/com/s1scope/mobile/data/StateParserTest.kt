@@ -209,7 +209,6 @@ class StateParserTest {
               "pack_temperature_max_c": 31.0,
               "pdu_temperature_c": 32.0,
               "balancing_temperature_c": null,
-              "charging_rate_percent": null,
               "charging": false,
               "charger_plugged_in": false,
               "charge_time_to_80_slow_min": null,

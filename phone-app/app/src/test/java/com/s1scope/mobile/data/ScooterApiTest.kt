@@ -35,6 +35,16 @@ class ScooterApiTest {
     @Volatile private var bleSecretBody: String =
         """{"ble_secret_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}"""
 
+    private val lastProvisionApiKey = AtomicReference<String?>(null)
+    private val lastProvisionBody = AtomicReference<String?>(null)
+    private val lastProvisionMethod = AtomicReference<String?>(null)
+    @Volatile private var provisionStatus: Int = 200
+    @Volatile private var provisionBody: String = """{"ok":true,"relay_key_epoch":1}"""
+    private val lastBleSetupApiKey = AtomicReference<String?>(null)
+    private val lastBleSetupBody = AtomicReference<String?>(null)
+    @Volatile private var bleSetupStatus: Int = 200
+    @Volatile private var bleSetupBody: String = """{"ok":true,"connection_unlock_enabled":true,"proximity_unlock_enabled":false}"""
+
     @Before
     fun setUp() {
         server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
@@ -53,6 +63,21 @@ class ScooterApiTest {
             lastBleSecretApiKey.set(exchange.requestHeaders.getFirst("x-api-key"))
             val body = bleSecretBody.toByteArray()
             exchange.sendResponseHeaders(bleSecretStatus, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/companion/provision") { exchange ->
+            lastProvisionApiKey.set(exchange.requestHeaders.getFirst("x-api-key"))
+            lastProvisionMethod.set(exchange.requestMethod)
+            lastProvisionBody.set(exchange.requestBody.bufferedReader().use { it.readText() })
+            val body = provisionBody.toByteArray()
+            exchange.sendResponseHeaders(provisionStatus, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/ble/setup") { exchange ->
+            lastBleSetupApiKey.set(exchange.requestHeaders.getFirst("x-api-key"))
+            lastBleSetupBody.set(exchange.requestBody.bufferedReader().use { it.readText() })
+            val body = bleSetupBody.toByteArray()
+            exchange.sendResponseHeaders(bleSetupStatus, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
         }
         server.createContext("/api/v1/pair") { exchange ->
@@ -130,6 +155,145 @@ class ScooterApiTest {
         assertTrue(result is ApiResult.Success)
         assertEquals(
             BleSecretFetchResult.NotProvisioned,
+            (result as ApiResult.Success).value,
+        )
+    }
+
+    @Test
+    fun `companionProvision posts the keys with the api key and maps the epoch`() {
+        val result = api.companionProvision(
+            "127.0.0.1", port, "key-123",
+            phoneIdHex = "ffeeddccbbaa99887766554433221100",
+            phoneIdentityPublicKeyHex = "11".repeat(32),
+            relayPublicKeyHex = "22".repeat(32),
+            relayKeyEpoch = 1,
+            relayHost = "85743642.xyz",
+            relayPort = 443,
+            relayTls = true,
+            syncEnabled = true,
+            localSyncEnabled = true,
+        )
+
+        assertTrue(result is ApiResult.Success)
+        assertEquals(
+            CompanionProvisionResult.Success(1),
+            (result as ApiResult.Success).value,
+        )
+        assertEquals("POST", lastProvisionMethod.get())
+        assertEquals("key-123", lastProvisionApiKey.get())
+        val sent = JSONObject(lastProvisionBody.get()!!)
+        assertEquals("ffeeddccbbaa99887766554433221100", sent.getString("phone_id_hex"))
+        assertEquals("11".repeat(32), sent.getString("phone_identity_public_key_hex"))
+        assertEquals("22".repeat(32), sent.getString("relay_public_key_hex"))
+        assertEquals(1, sent.getInt("relay_key_epoch"))
+        assertEquals("85743642.xyz", sent.getString("relay_host"))
+        assertEquals(443, sent.getInt("relay_port"))
+        assertEquals(true, sent.getBoolean("relay_tls"))
+        assertEquals(true, sent.getBoolean("sync_enabled"))
+        assertEquals(true, sent.getBoolean("local_sync_enabled"))
+    }
+
+    @Test
+    fun `bleSetup posts flags and maps success`() {
+        val result = api.bleSetup("127.0.0.1", port, "key-123", true, false)
+
+        assertTrue(result is ApiResult.Success)
+        assertEquals(BleSetupResult.Success, (result as ApiResult.Success).value)
+        assertEquals("key-123", lastBleSetupApiKey.get())
+        val sent = JSONObject(lastBleSetupBody.get()!!)
+        assertEquals(true, sent.getBoolean("connection_unlock_enabled"))
+        assertEquals(false, sent.getBoolean("proximity_unlock_enabled"))
+    }
+
+    @Test
+    fun `bleSetup maps auth, invalid and server errors`() {
+        bleSetupStatus = 401
+        bleSetupBody = """{"detail":"invalid API key"}"""
+        assertEquals(
+            BleSetupResult.Unauthorized,
+            (api.bleSetup("127.0.0.1", port, "bad", true, false) as ApiResult.Success).value,
+        )
+        bleSetupStatus = 400
+        bleSetupBody = """{"detail":"malformed request"}"""
+        assertEquals(
+            BleSetupResult.InvalidRequest("malformed request"),
+            (api.bleSetup("127.0.0.1", port, "key", true, false) as ApiResult.Success).value,
+        )
+        bleSetupStatus = 500
+        bleSetupBody = """{"detail":"BLE setup failed"}"""
+        assertEquals(
+            BleSetupResult.HttpError(500),
+            (api.bleSetup("127.0.0.1", port, "key", true, false) as ApiResult.Success).value,
+        )
+    }
+
+    @Test
+    fun `companionProvision maps 409 to rollback rejected`() {
+        provisionStatus = 409
+        provisionBody = """{"detail":"relay key epoch rollback rejected"}"""
+
+        val result = api.companionProvision(
+            "127.0.0.1", port, "key-123",
+            phoneIdHex = "ffeeddccbbaa99887766554433221100",
+            phoneIdentityPublicKeyHex = "11".repeat(32),
+            relayPublicKeyHex = "22".repeat(32),
+            relayKeyEpoch = 1,
+            relayHost = "relay.example.com",
+            relayPort = 443,
+            relayTls = true,
+            syncEnabled = true,
+            localSyncEnabled = true,
+        )
+
+        assertEquals(
+            CompanionProvisionResult.RollbackRejected,
+            (result as ApiResult.Success).value,
+        )
+    }
+
+    @Test
+    fun `companionProvision maps 401 to unauthorized`() {
+        provisionStatus = 401
+        provisionBody = """{"detail":"invalid API key"}"""
+
+        val result = api.companionProvision(
+            "127.0.0.1", port, "wrong-key",
+            phoneIdHex = "ffeeddccbbaa99887766554433221100",
+            phoneIdentityPublicKeyHex = "11".repeat(32),
+            relayPublicKeyHex = "22".repeat(32),
+            relayKeyEpoch = 1,
+            relayHost = "relay.example.com",
+            relayPort = 443,
+            relayTls = true,
+            syncEnabled = true,
+            localSyncEnabled = true,
+        )
+
+        assertEquals(
+            CompanionProvisionResult.Unauthorized,
+            (result as ApiResult.Success).value,
+        )
+    }
+
+    @Test
+    fun `companionProvision maps a 200 without epoch to invalid response`() {
+        provisionBody = """{"ok":true}"""
+
+        val result = api.companionProvision(
+            "127.0.0.1", port, "key-123",
+            phoneIdHex = "ffeeddccbbaa99887766554433221100",
+            phoneIdentityPublicKeyHex = "11".repeat(32),
+            relayPublicKeyHex = "22".repeat(32),
+            relayKeyEpoch = 1,
+            relayHost = "relay.example.com",
+            relayPort = 443,
+            relayTls = true,
+            syncEnabled = true,
+            localSyncEnabled = true,
+        )
+
+        assertEquals(
+            CompanionProvisionResult.InvalidResponse,
             (result as ApiResult.Success).value,
         )
     }

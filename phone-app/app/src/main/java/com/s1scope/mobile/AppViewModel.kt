@@ -1,6 +1,7 @@
 package com.s1scope.mobile
 
 import android.app.Application
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -8,8 +9,10 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.s1scope.mobile.data.ApiResult
+import com.s1scope.mobile.data.CompanionProvisionResult
 import com.s1scope.mobile.data.AutoConnectDecision
 import com.s1scope.mobile.data.BleSecretFetchResult
+import com.s1scope.mobile.data.BleSetupResult
 import com.s1scope.mobile.data.BatteryHealthEstimate
 import com.s1scope.mobile.data.AutoConnectInputs
 import com.s1scope.mobile.data.AutoConnectRules
@@ -29,12 +32,16 @@ import com.s1scope.mobile.data.ScooterApi
 import com.s1scope.mobile.data.ScooterState
 import com.s1scope.mobile.data.SettingsStore
 import com.s1scope.mobile.data.ValidationResult
+import com.s1scope.mobile.data.backup.BackupException
+import com.s1scope.mobile.data.backup.HistoryBackup
+import com.s1scope.mobile.data.backup.RestoreSummary
 import com.s1scope.mobile.data.discovery.AndroidScooterDiscovery
 import com.s1scope.mobile.data.discovery.DiscoveredScooter
 import com.s1scope.mobile.data.discovery.DiscoveryState
 import com.s1scope.mobile.data.discovery.ScooterDiscovery
 import com.s1scope.mobile.data.sync.AndroidNetworkMonitor
 import com.s1scope.mobile.data.sync.DefaultNetworkKind
+import com.s1scope.mobile.data.sync.DeveloperRelay
 import com.s1scope.mobile.data.sync.Hex
 import com.s1scope.mobile.data.sync.LiveTelemetryState
 import com.s1scope.mobile.data.sync.RelaySyncClient
@@ -90,6 +97,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val bleUnlockClient = BleUnlockClient(application)
     private var bleUnlockJob: Job? = null
     private var bleSecretFetchJob: Job? = null
+    private var relayProvisionJob: Job? = null
     // Shares the controller's battery-health hysteresis state, so the
     // connect-probe state and the poll-loop state present health as one
     // continuous (non-flapping) series.
@@ -193,6 +201,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var apiKeyInput by mutableStateOf("")
     var pairingCodeInput by mutableStateOf("")
     var usePairingCode by mutableStateOf(false)
+
+    /**
+     * First-run onboarding option: when checked, a successful pair/connect
+     * configures the developer relay as remote fallback (local Wi-Fi remains
+     * preferred when reachable). Reset once applied.
+     */
+    var onboardingUseDeveloperRelay by mutableStateOf(false)
 
     // Connection / live state (mirrored from the controller).
     var isConnecting by mutableStateOf(false)
@@ -310,6 +325,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var packCapacityMessage by mutableStateOf<String?>(null)
         private set
 
+    /** Home telemetry display mode; off keeps only the compact core fields. */
+    var advancedDetailsEnabled by mutableStateOf(false)
+        private set
+
+    /** Fault names the user has permanently dismissed. */
+    var ignoredFaults by mutableStateOf<Set<String>>(emptySet())
+        private set
+
     // BLE unlock (experimental). The secret itself is never mirrored into
     // Compose state beyond the transient input field: after a save the field
     // is blanked and only "saved" is shown, so the value is not echoed back.
@@ -328,6 +351,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * Cleared whenever the manual secret changes or is saved/cleared.
      */
     var isFetchingBleSecret by mutableStateOf(false)
+        private set
+    var isSettingUpBle by mutableStateOf(false)
         private set
     var bleSecretFetchError by mutableStateOf<String?>(null)
         private set
@@ -372,9 +397,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var relayPublicKeyInput by mutableStateOf("")
     var relaySettingsError by mutableStateOf<String?>(null)
+    /** Epoch of the effective relay pin (bundled/manual), shown in Relay settings. */
+    var relayKeyEpoch by mutableStateOf(0)
+        private set
+    var isPushingRelayKeys by mutableStateOf(false)
+        private set
+    var relayProvisionMessage by mutableStateOf<String?>(null)
+        private set
+    var relayProvisionError by mutableStateOf<String?>(null)
+        private set
     var syncedSummaries by mutableStateOf<List<SyncedSummary>>(emptyList())
         private set
     var syncGaps by mutableStateOf<List<SyncGap>>(emptyList())
+        private set
+
+    // History backup/restore (user-chosen file, optional password).
+    var backupBusy by mutableStateOf(false)
+        private set
+    var backupMessage by mutableStateOf<String?>(null)
+        private set
+    var backupError by mutableStateOf<String?>(null)
         private set
 
     // Synced history detail (one scooter, segmented into ride-like groups).
@@ -446,6 +488,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         packCapacityWh = settingsStore.packCapacityWh()
         packCapacityWhInput = packCapacityWh?.let(PackCapacityRules::format) ?: ""
+        advancedDetailsEnabled = settingsStore.advancedDetailsEnabled()
+        ignoredFaults = settingsStore.ignoredFaults()
 
         // BLE unlock: only the saved/not-saved fact is loaded (never the
         // secret value into the form), plus the persisted proximity toggle.
@@ -471,10 +515,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         relayPhoneId = relay.phoneIdHex
         relayPhoneIdentityPublicKey = Hex.encode(relayIdentity.publicKey)
         relayPublicKeyInput = relay.relayPublicKeyHex
+        relayKeyEpoch = relay.relayKeyEpoch
         // The client decides: it starts when either the relay fallback or a
         // local scooter endpoint (saved LAN host + API key) is available, so
         // local sync works even with the relay disabled.
         relayClient.start(viewModelScope)
+        // Re-push the relay keys to the paired scooter (best effort): covers
+        // a fresh scooter install and an app-update key rotation without
+        // any manual entry on either device.
+        pushRelayKeysFromSavedSettings()
 
         // Mirror the service's state so the live screen, the notification and
         // history all describe the same ride.
@@ -548,6 +597,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+
+        // The home screen shows the estimated SoH row too, so load the
+        // estimate at startup instead of waiting for the History screen.
+        viewModelScope.launch { refreshBatteryHealthEstimates() }
 
         // Network-return resume for live LAN telemetry. Relay sync observes
         // network changes separately (its own Unit stream) and reselects its
@@ -821,6 +874,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         connectWithKey(host, port, key)
     }
 
+    /** Applies a scanned node pairing QR payload and immediately pairs/connects. */
+    fun pairFromQr(host: String, port: Int, code: String) {
+        hostInput = host
+        portInput = port.toString()
+        pairingCodeInput = code
+        usePairingCode = true
+        connectionError = null
+        pairAndConnect()
+    }
+
     fun pairAndConnect() {
         healthMessage = null
         val validation =
@@ -951,6 +1014,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         explicitlyDisconnected = false
         hasConfiguredSession = true
         controller.startSession(host, port, key, state)
+        // A fresh install/pairing has a new phone id: push it (plus the
+        // relay/local sync config) to the scooter immediately so its local
+        // sync server stops rejecting this phone. If onboarding asked for the
+        // developer relay, configure it first; keep local Wi-Fi preferred.
+        if (onboardingUseDeveloperRelay) {
+            onboardingUseDeveloperRelay = false
+            relayHostInput = DeveloperRelay.HOST
+            relayPortInput = DeveloperRelay.PORT.toString()
+            relayTls = DeveloperRelay.TLS
+            relayPublicKeyInput = DeveloperRelay.PUBLIC_KEY_HEX
+            relayEnabled = true
+            preferLocalSync = true
+            relaySettingsError = null
+            saveRelaySettings()
+        } else {
+            pushRelayKeysFromSavedSettings()
+        }
         // A fresh LAN host/API key may make the local sync endpoint usable
         // (or reachable at a new address). The client ignores the call while
         // already running and picks the new inputs up on its next attempt;
@@ -1038,6 +1118,95 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- history backup / restore -----------------------------------------
+
+    /**
+     * Writes a history backup to the user-chosen document [uri]. Blank
+     * [password] means an unencrypted export; otherwise Argon2id +
+     * ChaCha20-Poly1305 encrypts it. Credentials and device identity are
+     * never included (see [HistoryBackup]).
+     */
+    fun exportHistoryBackup(uri: Uri, password: String) {
+        if (backupBusy) return
+        backupBusy = true
+        backupMessage = null
+        backupError = null
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val resolver = getApplication<Application>().contentResolver
+                    val output = resolver.openOutputStream(uri, "w")
+                        ?: throw BackupException("Could not open the selected file for writing.")
+                    output.use {
+                        HistoryBackup.export(
+                            controller.database,
+                            settingsStore.packCapacityWh(),
+                            password,
+                            it,
+                        )
+                    }
+                }
+                backupMessage = if (password.isBlank()) {
+                    "History backed up (unencrypted file)."
+                } else {
+                    "History backed up (encrypted)."
+                }
+            } catch (error: Exception) {
+                backupError = backupErrorText(error)
+            } finally {
+                backupBusy = false
+            }
+        }
+    }
+
+    /**
+     * Merges a backup back in (dedupe by record/ride identity), then reloads
+     * history. Encrypted files need their password. A failed or invalid file
+     * changes nothing.
+     */
+    fun importHistoryBackup(uri: Uri, password: String) {
+        if (backupBusy) return
+        backupBusy = true
+        backupMessage = null
+        backupError = null
+        viewModelScope.launch {
+            try {
+                val summary: RestoreSummary = withContext(Dispatchers.IO) {
+                    val resolver = getApplication<Application>().contentResolver
+                    val input = resolver.openInputStream(uri)
+                        ?: throw BackupException("Could not open the selected file.")
+                    input.use {
+                        HistoryBackup.restore(controller.database, password, it)
+                    }
+                }
+                summary.packCapacityWh?.let(settingsStore::savePackCapacityWh)
+                packCapacityWh = settingsStore.packCapacityWh()
+                packCapacityWhInput =
+                    packCapacityWh?.let(PackCapacityRules::format) ?: ""
+                backupMessage = buildString {
+                    append("Restored ")
+                    append(summary.restoredRides).append(" rides (")
+                    append(summary.skippedRides).append(" already present), ")
+                    append(summary.restoredSyncedRecords).append(" synced records (")
+                    append(summary.duplicateSyncedRecords).append(" duplicates merged), ")
+                    append(summary.restoredGaps).append(" gaps.")
+                }
+                AppLog.i(TAG_CONNECT, "history backup restored: $summary")
+                loadHistory()
+                loadChargeSessions()
+            } catch (error: Exception) {
+                backupError = backupErrorText(error)
+            } finally {
+                backupBusy = false
+            }
+        }
+    }
+
+    private fun backupErrorText(error: Throwable): String = when (error) {
+        is BackupException -> error.message ?: "Backup failed."
+        else -> "Backup failed: ${error.message ?: error.javaClass.simpleName}"
+    }
+
     /** Ends the current ride but keeps the connection (and foreground polling) alive. */
     fun stopRide() {
         controller.stopRide("stopped by user")
@@ -1084,6 +1253,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             RideSummaryStats.compute(selectedRideSamples, value)
         }
         loadHistory()
+    }
+
+    /** Toggles the full detailed telemetry view on the home screen. */
+    fun updateAdvancedDetailsEnabled(enabled: Boolean) {
+        if (advancedDetailsEnabled == enabled) return
+        advancedDetailsEnabled = enabled
+        settingsStore.setAdvancedDetailsEnabled(enabled)
+    }
+
+    /**
+     * Permanently dismisses the faults currently shown in the alert bar.
+     * Each fault name is notified once; a new future fault name is not
+     * suppressed by an older dismissal.
+     */
+    fun ignoreFaults(faults: Collection<String>) {
+        if (faults.isEmpty()) return
+        ignoredFaults = settingsStore.addIgnoredFaults(faults)
     }
 
     // --- BLE unlock (experimental) -------------------------------------------
@@ -1161,7 +1347,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * logged. Manual paste ([saveBleSecret]) remains the fallback.
      */
     fun fetchBleSecretFromScooter() {
-        if (isFetchingBleSecret) return
+        if (isFetchingBleSecret || isSettingUpBle) return
         val host = ConnectionSettingsRules.normalizeHost(hostInput)
         val key = ConnectionSettingsRules.normalizeApiKey(apiKeyInput)
         if (host.isEmpty() || key.isEmpty()) {
@@ -1265,6 +1451,123 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 isFetchingBleSecret = false
+            }
+        }
+    }
+
+    /**
+     * One-tap BLE provisioning from the phone: asks the paired scooter over
+     * its authenticated LAN API to generate a secret when needed and enable
+     * connection unlock (optionally proximity too), then fetches and saves
+     * the secret so the home Unlock/Lock button appears.
+     */
+    fun setupBleUnlock(enableProximity: Boolean) {
+        if (isSettingUpBle || isFetchingBleSecret) return
+        val host = ConnectionSettingsRules.normalizeHost(hostInput)
+        val key = ConnectionSettingsRules.normalizeApiKey(apiKeyInput)
+        if (host.isEmpty() || key.isEmpty()) {
+            bleSecretFetchError =
+                "Fill the scooter host and API key in the connection settings above " +
+                    "(or pair first), then try again."
+            bleSecretFetchMessage = null
+            return
+        }
+        val port = ConnectionSettingsRules.parsePort(portInput)
+        if (port == null) {
+            bleSecretFetchError =
+                "Enter a valid port in the connection settings above, then try again."
+            bleSecretFetchMessage = null
+            return
+        }
+        hostInput = host
+        portInput = port.toString()
+        apiKeyInput = key
+        bleSecretFetchError = null
+        bleSecretFetchMessage = null
+        isSettingUpBle = true
+        AppLog.i(
+            TAG_BLE,
+            "BLE setup attempt host=$host port=$port proximity=$enableProximity " +
+                "api_key=${LogMasking.maskApiKey(key)}",
+        )
+        bleSecretFetchJob = viewModelScope.launch {
+            try {
+                val setupResult = withContext(Dispatchers.IO) {
+                    api.bleSetup(host, port, key, true, enableProximity)
+                }
+                val setupError = when (setupResult) {
+                    is ApiResult.Success -> when (val mapped = setupResult.value) {
+                        BleSetupResult.Success -> null
+                        BleSetupResult.Unauthorized ->
+                            "Scooter rejected the API key — re-pair/update the connection settings."
+                        is BleSetupResult.InvalidRequest ->
+                            "Scooter rejected BLE setup" +
+                                (mapped.detail?.let { " ($it)" } ?: "") + "."
+                        BleSetupResult.InvalidResponse ->
+                            "Scooter returned an invalid BLE setup response."
+                        is BleSetupResult.HttpError ->
+                            "Scooter returned HTTP ${mapped.status} during BLE setup."
+                    }
+                    is ApiResult.HttpError -> setupResult.userMessage
+                    is ApiResult.NetworkError -> setupResult.message
+                }
+                if (setupError != null) {
+                    bleSecretFetchError = setupError
+                    return@launch
+                }
+                val fetch = withContext(Dispatchers.IO) { api.bleSecret(host, port, key) }
+                when (fetch) {
+                    is ApiResult.Success -> when (val fetched = fetch.value) {
+                        is BleSecretFetchResult.Success -> {
+                            val parsed = BleUnlockAuth.parseSecretHex(fetched.secretHex)
+                            if (parsed == null) {
+                                bleSecretFetchError =
+                                    "Scooter returned an invalid BLE secret — nothing was saved."
+                            } else {
+                                settingsStore.saveBleSecretHex(
+                                    BleUnlockAuth.formatSecretHex(parsed),
+                                )
+                                parsed.fill(0)
+                                settingsStore.save(ConnectionSettings(host, port, key))
+                                bleSecretInput = ""
+                                bleSecretSaved = true
+                                bleSecretError = null
+                                bleSecretMessage = null
+                                bleSecretFetchError = null
+                                bleSecretFetchMessage = buildString {
+                                    append("BLE unlock set up on the scooter and saved.")
+                                    if (enableProximity) {
+                                        append(
+                                            " Proximity unlock is enabled on the scooter; " +
+                                                "turn on \"Advertise for proximity unlock\" below."
+                                        )
+                                    }
+                                }
+                                AppLog.i(TAG_BLE, "BLE setup completed and secret saved")
+                            }
+                        }
+                        BleSecretFetchResult.NotProvisioned -> {
+                            bleSecretFetchError =
+                                "Scooter enabled BLE but did not return a secret — check the node version."
+                        }
+                        BleSecretFetchResult.Unauthorized -> {
+                            bleSecretFetchError =
+                                "Scooter rejected the API key while fetching the BLE secret."
+                        }
+                        BleSecretFetchResult.InvalidResponse -> {
+                            bleSecretFetchError =
+                                "Scooter returned an invalid BLE secret response — nothing was saved."
+                        }
+                        is BleSecretFetchResult.HttpError -> {
+                            bleSecretFetchError =
+                                "Scooter returned HTTP ${fetched.status} while fetching the BLE secret."
+                        }
+                    }
+                    is ApiResult.HttpError -> bleSecretFetchError = fetch.userMessage
+                    is ApiResult.NetworkError -> bleSecretFetchError = fetch.message
+                }
+            } finally {
+                isSettingUpBle = false
             }
         }
     }
@@ -1414,10 +1717,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             relaySettingsError = "Relay public key must be exactly 64 hex characters (32 bytes)."
             return
         }
+        // Bundled key/epoch wins over an older stored pin (app-update
+        // rotation); a typed override at the current epoch is kept. An
+        // empty field resolves to the bundled pin.
+        val (resolvedRelayPin, resolvedRelayEpoch) =
+            settingsStore.resolveRelayPublicKey(relayPublicKey)
         val validPort = port?.takeIf { it in 1..65535 } ?: RelaySyncConfig.DEFAULT_PORT
         relayHostInput = host
         relayPortInput = validPort.toString()
-        relayPublicKeyInput = relayPublicKey
+        relayPublicKeyInput = resolvedRelayPin
+        relayKeyEpoch = resolvedRelayEpoch
         relaySettingsError = null
         val config = RelaySyncConfig(
             host = host,
@@ -1426,7 +1735,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             enabled = relayEnabled,
             phoneIdHex = relayPhoneId,
             preferLocalSync = preferLocalSync,
-            relayPublicKeyHex = relayPublicKey,
+            relayPublicKeyHex = resolvedRelayPin,
+            relayKeyEpoch = resolvedRelayEpoch,
         )
         relayConfig = config
         settingsStore.saveRelay(config)
@@ -1437,6 +1747,221 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!relayClient.start(viewModelScope) && relayEnabled) {
             relaySettingsError =
                 "Sync is not configured: enter a relay host, or save a scooter LAN connection."
+        }
+        // Saving relay settings is also the moment to (re)provision the
+        // scooter from here, so a rotation or override lands immediately.
+        pushRelayKeysFromSavedSettings()
+    }
+
+    /**
+     * One-tap setup for the hosted developer relay: fills the endpoint and
+     * bundled pinned key, enables relay sync, and prefers it over the local
+     * scooter endpoint. The relay uses TLS and authenticated device streams;
+     * payload-level end-to-end encryption is not implemented yet.
+     */
+    fun connectToDeveloperRelay() {
+        relayHostInput = DeveloperRelay.HOST
+        relayPortInput = DeveloperRelay.PORT.toString()
+        relayTls = DeveloperRelay.TLS
+        relayPublicKeyInput = DeveloperRelay.PUBLIC_KEY_HEX
+        relayEnabled = true
+        preferLocalSync = false
+        relaySettingsError = null
+        saveRelaySettings()
+    }
+
+    /**
+     * Manual "Send relay keys to scooter": pushes this phone's id, identity
+     * public key and the effective relay pin/epoch to the paired scooter
+     * over the LAN (`POST /api/v1/companion/provision`), using the
+     * connection-form host/port/API key exactly like
+     * [fetchBleSecretFromScooter]. The pin sent is resolved from the form
+     * field, so an unsaved advanced override also works.
+     */
+    fun pushRelaySettingsToScooter() {
+        if (isPushingRelayKeys) return
+        val host = ConnectionSettingsRules.normalizeHost(hostInput)
+        val key = ConnectionSettingsRules.normalizeApiKey(apiKeyInput)
+        if (host.isEmpty() || key.isEmpty()) {
+            relayProvisionError =
+                "Save a scooter LAN connection (or pair first), then try again."
+            relayProvisionMessage = null
+            return
+        }
+        val port = ConnectionSettingsRules.parsePort(portInput)
+        if (port == null) {
+            relayProvisionError =
+                "Enter a valid scooter port in the connection settings, then try again."
+            relayProvisionMessage = null
+            return
+        }
+        val typedPin = relayPublicKeyInput.trim().lowercase()
+        if (typedPin.isNotEmpty() && Hex.decode(typedPin)?.size != 32) {
+            relayProvisionError =
+                "Relay public key must be exactly 64 hex characters (32 bytes)."
+            relayProvisionMessage = null
+            return
+        }
+        val (pin, epoch) = settingsStore.resolveRelayPublicKey(typedPin)
+        val config = relayConfig
+        launchRelayPush(
+            host, port, key, pin, epoch,
+            relayHost = config.host,
+            relayPort = config.port,
+            relayTls = config.tls,
+            syncEnabled = config.enabled,
+            localSyncEnabled = true,
+            manual = true,
+        )
+    }
+
+    /**
+     * Best-effort automatic push using the saved LAN connection, run on app
+     * start and after saving relay settings. Silent on failure (the scooter
+     * is usually off-LAN away from home); the manual button is the retry
+     * path. Idempotent on the scooter: re-applying the same epoch is a
+     * no-op update and older epochs are rejected there.
+     */
+    private fun pushRelayKeysFromSavedSettings() {
+        val saved = settingsStore.load()
+        val host = ConnectionSettingsRules.normalizeHost(saved.host)
+        val key = ConnectionSettingsRules.normalizeApiKey(saved.apiKey)
+        if (host.isEmpty() || key.isEmpty()) return
+        val config = relayConfig
+        launchRelayPush(
+            host, saved.port, key,
+            config.relayPublicKeyHex, config.relayKeyEpoch,
+            relayHost = config.host,
+            relayPort = config.port,
+            relayTls = config.tls,
+            syncEnabled = config.enabled,
+            localSyncEnabled = true,
+            manual = false,
+        )
+    }
+
+    private fun launchRelayPush(
+        host: String,
+        port: Int,
+        apiKey: String,
+        relayPinHex: String,
+        relayEpoch: Int,
+        relayHost: String,
+        relayPort: Int,
+        relayTls: Boolean,
+        syncEnabled: Boolean,
+        localSyncEnabled: Boolean,
+        manual: Boolean,
+    ) {
+        if (isPushingRelayKeys) return
+        isPushingRelayKeys = true
+        if (manual) {
+            relayProvisionError = null
+            relayProvisionMessage = null
+        }
+        AppLog.i(
+            TAG_RELAY,
+            "relay provision push attempt host=$host port=$port epoch=$relayEpoch " +
+                "api_key=${LogMasking.maskApiKey(apiKey)}",
+        )
+        // Capture the payload synchronously from the store, not from the
+        // Compose state vars inside the IO coroutine: the startup auto-push
+        // runs from init, where the state vars may not have settled yet.
+        val resolvedPhoneIdHex = settingsStore.loadRelay().phoneIdHex
+        val resolvedIdentityHex = Hex.encode(relayIdentity.publicKey)
+        relayProvisionJob = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    api.companionProvision(
+                        host, port, apiKey,
+                        phoneIdHex = resolvedPhoneIdHex,
+                        phoneIdentityPublicKeyHex = resolvedIdentityHex,
+                        relayPublicKeyHex = relayPinHex,
+                        relayKeyEpoch = relayEpoch,
+                        relayHost = relayHost,
+                        relayPort = relayPort,
+                        relayTls = relayTls,
+                        syncEnabled = syncEnabled,
+                        localSyncEnabled = localSyncEnabled,
+                    )
+                }
+                when (result) {
+                    is ApiResult.Success -> when (val provisioned = result.value) {
+                        is CompanionProvisionResult.Success -> {
+                            relayKeyEpoch = provisioned.epoch
+                            if (manual) {
+                                // Like the BLE-secret fetch: persist the LAN
+                                // settings only after the scooter accepted them.
+                                settingsStore.save(ConnectionSettings(host, port, apiKey))
+                                hostInput = host
+                                portInput = port.toString()
+                                apiKeyInput = apiKey
+                                relayProvisionMessage =
+                                    "Relay keys sent to scooter (epoch ${provisioned.epoch})."
+                            } else {
+                                relayProvisionMessage =
+                                    "Relay keys re-sent to scooter (epoch ${provisioned.epoch})."
+                            }
+                            AppLog.i(
+                                TAG_RELAY,
+                                "relay provision push ok epoch=${provisioned.epoch} manual=$manual",
+                            )
+                        }
+                        CompanionProvisionResult.RollbackRejected -> {
+                            if (manual) {
+                                relayProvisionError =
+                                    "The scooter already holds a newer relay key — " +
+                                        "update this phone app, then try again (409)."
+                            }
+                            AppLog.w(TAG_RELAY, "relay provision push: epoch rollback rejected")
+                        }
+                        CompanionProvisionResult.Unauthorized -> {
+                            if (manual) {
+                                relayProvisionError =
+                                    "Scooter rejected the API key — re-pair/update the " +
+                                        "connection settings, then try again (401)."
+                            }
+                            AppLog.w(TAG_RELAY, "relay provision push: API key rejected (401)")
+                        }
+                        is CompanionProvisionResult.InvalidRequest -> {
+                            if (manual) {
+                                relayProvisionError =
+                                    "Scooter rejected the relay keys" +
+                                        (provisioned.detail?.let { " ($it)" } ?: "") +
+                                        " — check Relay settings and Save again."
+                            }
+                            AppLog.w(
+                                TAG_RELAY,
+                                "relay provision push: invalid request " +
+                                    "(${LogMasking.detail(provisioned.detail)})",
+                            )
+                        }
+                        CompanionProvisionResult.InvalidResponse -> {
+                            if (manual) {
+                                relayProvisionError =
+                                    "Scooter returned an invalid provisioning response."
+                            }
+                            AppLog.w(TAG_RELAY, "relay provision push: invalid response")
+                        }
+                        is CompanionProvisionResult.HttpError -> {
+                            if (manual) {
+                                relayProvisionError =
+                                    "Scooter returned HTTP ${provisioned.status}."
+                            }
+                            AppLog.w(
+                                TAG_RELAY,
+                                "relay provision push http ${provisioned.status} at $host:$port",
+                            )
+                        }
+                    }
+                    is ApiResult.HttpError ->
+                        if (manual) relayProvisionError = result.userMessage
+                    is ApiResult.NetworkError ->
+                        if (manual) relayProvisionError = result.message
+                }
+            } finally {
+                isPushingRelayKeys = false
+            }
         }
     }
 
@@ -1598,6 +2123,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         const val TAG_CONNECT = "Connection"
         const val TAG_BLE = "BleUnlock"
+        const val TAG_RELAY = "RelaySync"
 
         /** Enough for five digits and two decimals, e.g. "1170.25". */
         const val MAX_PACK_CAPACITY_INPUT = 8

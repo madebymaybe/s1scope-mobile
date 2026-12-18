@@ -101,10 +101,106 @@ object BleSecretResponse {
 }
 
 /**
- * Read-only client for the scooter's LAN API.
+ * Outcome of `POST /api/v1/companion/provision`, mapped purely from the
+ * HTTP status code and response body (see [CompanionProvisionResponse]).
+ * The pushed values are public keys/ids, so outcomes may be logged; the
+ * API key never is.
+ */
+sealed interface CompanionProvisionResult {
+    /** 200: the scooter applied the keys at [epoch]. */
+    data class Success(val epoch: Int) : CompanionProvisionResult
+
+    /** 409: the scooter already holds a newer relay-key epoch. */
+    data object RollbackRejected : CompanionProvisionResult
+
+    /** 401: the scooter rejected the API key. */
+    data object Unauthorized : CompanionProvisionResult
+
+    /** 400: the scooter rejected a field; [detail] names it (no values). */
+    data class InvalidRequest(val detail: String?) : CompanionProvisionResult
+
+    /** 200 whose body lacks a valid `relay_key_epoch`. */
+    data object InvalidResponse : CompanionProvisionResult
+
+    /** Any other HTTP status. */
+    data class HttpError(val status: Int) : CompanionProvisionResult
+}
+
+/**
+ * Pure mapping for `POST /api/v1/companion/provision` responses, kept free
+ * of the HTTP transport so the contract can be pinned in unit tests:
  *
- * Only GET /health, GET /state, GET /ble-secret and POST /pair are
- * implemented. There is no command/write endpoint on purpose.
+ * - 200 `{"ok":true,"relay_key_epoch":<n>}` -> [CompanionProvisionResult.Success]
+ * - 409 -> [CompanionProvisionResult.RollbackRejected]
+ * - 401 -> [CompanionProvisionResult.Unauthorized]
+ * - 400 -> [CompanionProvisionResult.InvalidRequest] with the body's detail
+ * - anything else -> [CompanionProvisionResult.HttpError]
+ */
+object CompanionProvisionResponse {
+    fun map(status: Int, body: String): CompanionProvisionResult {
+        if (status == 401) return CompanionProvisionResult.Unauthorized
+        if (status == 409) return CompanionProvisionResult.RollbackRejected
+        if (status == 400) {
+            val detail = try {
+                JSONObject(body).optString("detail").takeIf { it.isNotBlank() }
+            } catch (_: JSONException) {
+                null
+            }
+            return CompanionProvisionResult.InvalidRequest(detail)
+        }
+        if (status != 200) return CompanionProvisionResult.HttpError(status)
+        val epoch = try {
+            val json = JSONObject(body)
+            if (json.has("relay_key_epoch")) json.optInt("relay_key_epoch", -1) else -1
+        } catch (_: JSONException) {
+            -1
+        }
+        return if (epoch >= 0) {
+            CompanionProvisionResult.Success(epoch)
+        } else {
+            CompanionProvisionResult.InvalidResponse
+        }
+    }
+}
+
+/** Outcome of `POST /api/v1/ble/setup`, mapped from HTTP status/body. */
+sealed interface BleSetupResult {
+    data object Success : BleSetupResult
+    data object Unauthorized : BleSetupResult
+    data class InvalidRequest(val detail: String?) : BleSetupResult
+    data class HttpError(val status: Int) : BleSetupResult
+    data object InvalidResponse : BleSetupResult
+}
+
+/** Pure mapping for `POST /api/v1/ble/setup` responses. */
+object BleSetupResponse {
+    fun map(status: Int, body: String): BleSetupResult {
+        if (status == 401) return BleSetupResult.Unauthorized
+        if (status == 400) {
+            val detail = try {
+                JSONObject(body).optString("detail").takeIf { it.isNotBlank() }
+            } catch (_: JSONException) {
+                null
+            }
+            return BleSetupResult.InvalidRequest(detail)
+        }
+        if (status != 200) return BleSetupResult.HttpError(status)
+        val ok = try {
+            JSONObject(body).optBoolean("ok", false)
+        } catch (_: JSONException) {
+            false
+        }
+        return if (ok) BleSetupResult.Success else BleSetupResult.InvalidResponse
+    }
+}
+
+/**
+ * Client for the scooter's LAN API.
+ *
+ * GET /health, GET /state, GET /ble-secret and POST /pair are implemented,
+ * plus POST /api/v1/companion/provision and POST /api/v1/ble/setup — the
+ * authenticated writes used to configure the scooter from the phone so
+ * nobody types hex or toggles scooter-side settings by hand.
  */
 class ScooterApi(
     private val connectTimeoutMs: Int = 4_000,
@@ -274,6 +370,124 @@ class ScooterApi(
             is ApiResult.HttpError -> response
             is ApiResult.NetworkError -> response
         }
+
+    /**
+     * Pushes this phone's relay-sync identity to the scooter over the LAN:
+     * `POST /api/v1/companion/provision` with the saved API key as
+     * `x-api-key`, exactly like [state]. The body carries only public
+     * values (phone id, phone identity public key, pinned relay key and
+     * its epoch); only the mapped outcome/epoch is logged.
+     */
+    fun companionProvision(
+        host: String,
+        port: Int,
+        apiKey: String,
+        phoneIdHex: String,
+        phoneIdentityPublicKeyHex: String,
+        relayPublicKeyHex: String,
+        relayKeyEpoch: Int,
+        relayHost: String,
+        relayPort: Int,
+        relayTls: Boolean,
+        syncEnabled: Boolean,
+        localSyncEnabled: Boolean,
+    ): ApiResult<CompanionProvisionResult> {
+        val body = JSONObject()
+            .put("phone_id_hex", phoneIdHex.trim().lowercase())
+            .put("phone_identity_public_key_hex", phoneIdentityPublicKeyHex.trim().lowercase())
+            .put("relay_public_key_hex", relayPublicKeyHex.trim().lowercase())
+            .put("relay_key_epoch", relayKeyEpoch)
+            .put("relay_host", relayHost.trim())
+            .put("relay_port", relayPort)
+            .put("relay_tls", relayTls)
+            .put("sync_enabled", syncEnabled)
+            .put("local_sync_enabled", localSyncEnabled)
+            .toString()
+        return when (
+            val response = execute(
+                "POST", host, port, "/api/v1/companion/provision",
+                apiKey = apiKey, body = body,
+            )
+        ) {
+            is ApiResult.Success -> {
+                val http = response.value
+                val mapped = CompanionProvisionResponse.map(http.status, http.body)
+                when (mapped) {
+                    is CompanionProvisionResult.Success ->
+                        AppLog.i(TAG, "companion provision ok: scooter applied epoch=${mapped.epoch}")
+                    CompanionProvisionResult.RollbackRejected ->
+                        AppLog.w(TAG, "companion provision: scooter rejected epoch rollback (409)")
+                    CompanionProvisionResult.Unauthorized ->
+                        AppLog.w(TAG, "companion provision: API key rejected (401)")
+                    is CompanionProvisionResult.InvalidRequest ->
+                        AppLog.w(
+                            TAG,
+                            "companion provision: scooter rejected a field " +
+                                "(400, ${LogMasking.detail(mapped.detail)})",
+                        )
+                    CompanionProvisionResult.InvalidResponse ->
+                        AppLog.w(
+                            TAG,
+                            "companion provision: invalid response " +
+                                "(status=${http.status}, ${http.body.length} bytes)",
+                        )
+                    is CompanionProvisionResult.HttpError ->
+                        AppLog.w(TAG, "companion provision failed status=${mapped.status}")
+                }
+                ApiResult.Success(mapped)
+            }
+            is ApiResult.HttpError -> response
+            is ApiResult.NetworkError -> response
+        }
+    }
+
+    /**
+     * One-tap BLE setup on the scooter: generates a secret if none exists and
+     * enables connection unlock (and optionally proximity unlock). The phone
+     * fetches the secret afterwards through [bleSecret]; this call logs only
+     * the outcome.
+     */
+    fun bleSetup(
+        host: String,
+        port: Int,
+        apiKey: String,
+        connectionUnlockEnabled: Boolean,
+        proximityUnlockEnabled: Boolean,
+    ): ApiResult<BleSetupResult> {
+        val body = JSONObject()
+            .put("connection_unlock_enabled", connectionUnlockEnabled)
+            .put("proximity_unlock_enabled", proximityUnlockEnabled)
+            .toString()
+        return when (
+            val response = execute(
+                "POST", host, port, "/api/v1/ble/setup",
+                apiKey = apiKey, body = body,
+            )
+        ) {
+            is ApiResult.Success -> {
+                val http = response.value
+                val mapped = BleSetupResponse.map(http.status, http.body)
+                when (mapped) {
+                    BleSetupResult.Success ->
+                        AppLog.i(TAG, "BLE setup ok: scooter configured")
+                    BleSetupResult.Unauthorized ->
+                        AppLog.w(TAG, "BLE setup: API key rejected (401)")
+                    is BleSetupResult.InvalidRequest ->
+                        AppLog.w(
+                            TAG,
+                            "BLE setup: invalid request (400, ${LogMasking.detail(mapped.detail)})",
+                        )
+                    BleSetupResult.InvalidResponse ->
+                        AppLog.w(TAG, "BLE setup: invalid response")
+                    is BleSetupResult.HttpError ->
+                        AppLog.w(TAG, "BLE setup failed status=${mapped.status}")
+                }
+                ApiResult.Success(mapped)
+            }
+            is ApiResult.HttpError -> response
+            is ApiResult.NetworkError -> response
+        }
+    }
 
     private fun httpError(response: HttpResponse): ApiResult.HttpError {
         val detail = runCatching {

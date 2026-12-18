@@ -30,6 +30,7 @@ class ChargeSessionAnalyzerTest {
         sequence = sequence,
         recordedAt = atMs,
         speedKmh = 0.0,
+        batteryCurrentA = 0.0,
     )
 
     @Test
@@ -146,5 +147,42 @@ class ChargeSessionAnalyzerTest {
         val session = ChargeSessionAnalyzer.analyze(chargingNoVoltage).single()
         assertNull(session.energyWh)
         assertEquals(120_000L, session.durationMs)
+    }
+
+    @Test
+    fun `sparse delta records forward-fill into one charging session`() {
+        // Observed scooter pattern: a full charging reading every ~10 minutes
+        // (with speed=0 and current/voltage/temperature), and intermediate
+        // records that omit those fields entirely every ~5 seconds.
+        val samples = mutableListOf<SyncedSample>()
+        val fullRefreshEvery = 120
+        var sequence = 0L
+        var at = 0L
+        var fullIndex = 0
+        while (fullIndex < 7) {
+            val isFull = sequence % fullRefreshEvery == 0L
+            samples += SyncedSample(
+                sequence = sequence,
+                recordedAt = at,
+                batteryPercent = if (isFull) 32.0 + fullIndex * 10.0 else null,
+                speedKmh = if (isFull) 0.0 else null,
+                batteryCurrentA = if (isFull) 11.0 else null,
+                chargingCurrentA = if (isFull) 11.0 else null,
+                chargingVoltageV = if (isFull) 52.0 else null,
+                packTemperatureC = if (isFull) 28.0 + fullIndex else null,
+            )
+            if (isFull) fullIndex++
+            sequence++
+            at += 5_000L
+        }
+
+        val session = ChargeSessionAnalyzer.analyze(samples).single()
+        assertEquals(0L, session.startedAtMs)
+        assertEquals(6 * fullRefreshEvery * 5_000L, session.endedAtMs)
+        assertEquals(32.0, session.startBatteryPercent!!, 1e-9)
+        assertEquals(92.0, session.endBatteryPercent!!, 1e-9)
+        assertTrue(session.energyWh!! > 100.0)
+        assertEquals(28.0, session.temperatureMinC!!, 1e-9)
+        assertEquals(34.0, session.temperatureMaxC!!, 1e-9)
     }
 }

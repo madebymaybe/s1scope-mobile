@@ -4,6 +4,7 @@ import android.content.Context
 import com.olaha.protocol.RelayAuth
 import com.s1scope.mobile.data.ble.BleUnlockAuth
 import com.s1scope.mobile.data.ble.ProximityCounterRules
+import com.s1scope.mobile.data.sync.BundledRelayKey
 import com.s1scope.mobile.data.sync.Hex
 import com.s1scope.mobile.data.sync.PhoneId
 import com.s1scope.mobile.data.sync.RelaySyncConfig
@@ -85,6 +86,29 @@ class SettingsStore(context: Context) {
         }.apply()
     }
 
+    /** Whether the home screen shows the full advanced telemetry details. */
+    fun advancedDetailsEnabled(): Boolean =
+        prefs.getBoolean(KEY_ADVANCED_DETAILS_ENABLED, false)
+
+    fun setAdvancedDetailsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ADVANCED_DETAILS_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Fault names the user has permanently dismissed. Each fault is notified
+     * once; a later new fault name is not covered by an earlier dismissal.
+     */
+    fun ignoredFaults(): Set<String> =
+        prefs.getStringSet(KEY_IGNORED_FAULTS, emptySet())?.toSet() ?: emptySet()
+
+    fun addIgnoredFaults(faults: Collection<String>): Set<String> {
+        val additions = faults.map(String::trim).filter(String::isNotEmpty).toSet()
+        if (additions.isEmpty()) return ignoredFaults()
+        val updated = ignoredFaults() + additions
+        prefs.edit().putStringSet(KEY_IGNORED_FAULTS, updated).apply()
+        return updated
+    }
+
     // --- BLE unlock (experimental) -------------------------------------------
     //
     // The 32-byte shared secret is stored as normalised lowercase hex, like
@@ -155,18 +179,45 @@ class SettingsStore(context: Context) {
      * and persisted the first time this is called, so it survives restarts
      * even while sync stays disabled.
      */
-    fun loadRelay(): RelaySyncConfig = RelaySyncConfig(
-        host = prefs.getString(KEY_RELAY_HOST, "") ?: "",
-        port = prefs.getInt(KEY_RELAY_PORT, RelaySyncConfig.DEFAULT_PORT),
-        tls = prefs.getBoolean(KEY_RELAY_TLS, false),
-        enabled = prefs.getBoolean(KEY_RELAY_ENABLED, false),
-        phoneIdHex = ensurePhoneId(),
-        // Prefer-local defaults to true, including for installs that predate
-        // the setting: the scooter's local sync server is the fast path and
-        // the relay remains the fallback.
-        preferLocalSync = prefs.getBoolean(KEY_PREFER_LOCAL_SYNC, true),
-        relayPublicKeyHex = prefs.getString(KEY_RELAY_PUBLIC_KEY, "") ?: "",
-    )
+    fun loadRelay(): RelaySyncConfig {
+        // Resolve the bundled relay key/epoch (see BundledRelayKey) and
+        // persist the resolution so a key rotation delivered by an app
+        // update replaces an older stored pin exactly once.
+        val storedPin = prefs.getString(KEY_RELAY_PUBLIC_KEY, "") ?: ""
+        val storedEpoch = prefs.getInt(KEY_RELAY_KEY_EPOCH, 0)
+        val (effectivePin, effectiveEpoch) = BundledRelayKey.effective(storedPin, storedEpoch)
+        if (effectivePin != storedPin || effectiveEpoch != storedEpoch) {
+            prefs.edit()
+                .putString(KEY_RELAY_PUBLIC_KEY, effectivePin)
+                .putInt(KEY_RELAY_KEY_EPOCH, effectiveEpoch)
+                .apply()
+        }
+        return RelaySyncConfig(
+            host = prefs.getString(KEY_RELAY_HOST, "") ?: "",
+            port = prefs.getInt(KEY_RELAY_PORT, RelaySyncConfig.DEFAULT_PORT),
+            tls = prefs.getBoolean(KEY_RELAY_TLS, false),
+            enabled = prefs.getBoolean(KEY_RELAY_ENABLED, false),
+            phoneIdHex = ensurePhoneId(),
+            // Prefer-local defaults to true, including for installs that predate
+            // the setting: the scooter's local sync server is the fast path and
+            // the relay remains the fallback.
+            preferLocalSync = prefs.getBoolean(KEY_PREFER_LOCAL_SYNC, true),
+            relayPublicKeyHex = effectivePin,
+            relayKeyEpoch = effectiveEpoch,
+        )
+    }
+
+    /**
+     * Resolves a relay pin typed into the settings form against the bundled
+     * key: an older stored epoch lets the bundled pin win (app-update
+     * rotation); otherwise a valid typed override is kept at the stored
+     * epoch. Returns the pin/epoch to persist and push to the scooter.
+     */
+    fun resolveRelayPublicKey(inputPinHex: String): Pair<String, Int> =
+        BundledRelayKey.effective(
+            inputPinHex,
+            prefs.getInt(KEY_RELAY_KEY_EPOCH, 0),
+        )
 
     fun saveRelay(config: RelaySyncConfig) {
         prefs.edit()
@@ -177,6 +228,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_PHONE_ID, config.phoneIdHex)
             .putBoolean(KEY_PREFER_LOCAL_SYNC, config.preferLocalSync)
             .putString(KEY_RELAY_PUBLIC_KEY, config.relayPublicKeyHex.trim().lowercase())
+            .putInt(KEY_RELAY_KEY_EPOCH, config.relayKeyEpoch.coerceAtLeast(0))
             .apply()
     }
 
@@ -228,10 +280,13 @@ class SettingsStore(context: Context) {
         const val KEY_RELAY_ENABLED = "relay_enabled"
         const val KEY_PREFER_LOCAL_SYNC = "prefer_local_sync"
         const val KEY_RELAY_PUBLIC_KEY = "relay_public_key_hex"
+        const val KEY_RELAY_KEY_EPOCH = "relay_key_epoch"
         const val KEY_RELAY_IDENTITY_PRIVATE_KEY = "relay_identity_private_key_hex"
         const val KEY_PHONE_ID = "phone_id"
         const val KEY_RECORDING_ENABLED = "recording_enabled"
         const val KEY_PACK_CAPACITY_WH = "pack_capacity_wh"
+        const val KEY_ADVANCED_DETAILS_ENABLED = "advanced_details_enabled"
+        const val KEY_IGNORED_FAULTS = "ignored_faults"
         const val KEY_BLE_SECRET_HEX = "ble_secret_hex"
         const val KEY_BLE_PROXIMITY_COUNTER = "ble_proximity_counter"
         const val KEY_BLE_PROXIMITY_ENABLED = "ble_proximity_enabled"

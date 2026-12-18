@@ -160,19 +160,19 @@ class AppNavigationTest {
     }
 
     @Test
-    fun `history and relay return to telemetry for a configured away user`() {
+    fun `history returns to telemetry for a configured away user and connection settings returns to settings`() {
         assertEquals(
             AppScreen.TELEMETRY,
             backTarget(AppScreen.HISTORY, isConnected = false, hasConfiguredSession = true),
         )
         assertEquals(
-            AppScreen.TELEMETRY,
+            AppScreen.CONNECT,
             backTarget(AppScreen.RELAY, isConnected = false, hasConfiguredSession = true),
         )
     }
 
     @Test
-    fun `history and relay return to the form after an explicit disconnect`() {
+    fun `history and connection settings return to the form after an explicit disconnect`() {
         assertEquals(
             AppScreen.CONNECT,
             backTarget(
@@ -194,7 +194,7 @@ class AppNavigationTest {
     }
 
     @Test
-    fun `history and relay return to the form without a configured session`() {
+    fun `history and connection settings return to the form without a configured session`() {
         assertEquals(
             AppScreen.CONNECT,
             backTarget(AppScreen.HISTORY, isConnected = false, hasConfiguredSession = false),
@@ -204,9 +204,21 @@ class AppNavigationTest {
             backTarget(AppScreen.RELAY, isConnected = false, hasConfiguredSession = false),
         )
         assertEquals(
-            AppScreen.TELEMETRY,
+            AppScreen.CONNECT,
             backTarget(AppScreen.RELAY, isConnected = true, hasConfiguredSession = false),
         )
+    }
+
+    @Test
+    fun `settings back returns home for a paired user and is disabled during first-run setup`() {
+        assertEquals(AppScreen.TELEMETRY, connectionBackTarget(setupComplete = true))
+        assertNull(connectionBackTarget(setupComplete = false))
+    }
+
+    @Test
+    fun `backup returns to settings`() {
+        assertEquals(AppScreen.CONNECT, backTarget(AppScreen.BACKUP, isConnected = true))
+        assertEquals(AppScreen.CONNECT, backTarget(AppScreen.BACKUP, isConnected = false))
     }
 
     @Test

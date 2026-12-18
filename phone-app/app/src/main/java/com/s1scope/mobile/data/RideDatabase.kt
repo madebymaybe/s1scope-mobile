@@ -16,6 +16,7 @@ import com.s1scope.mobile.data.sync.SyncedHistoryPaging
 import com.s1scope.mobile.data.sync.SyncedRecord
 import com.s1scope.mobile.data.sync.SyncedSample
 import com.s1scope.mobile.data.sync.SyncedSummary
+import java.util.UUID
 
 data class RideSample(
     val recordedAt: Long,
@@ -77,6 +78,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             """
             CREATE TABLE rides (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ride_uuid TEXT NOT NULL UNIQUE,
                 host TEXT NOT NULL,
                 started_at INTEGER NOT NULL,
                 ended_at INTEGER,
@@ -145,6 +147,19 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL(RideQueries.MIGRATION_V5_ADD_LATITUDE_DEG)
             db.execSQL(RideQueries.MIGRATION_V5_ADD_LONGITUDE_DEG)
         }
+        // v7 adds a stable ride UUID so backup/restore can merge rides
+        // idempotently. Existing rows get a generated value before the
+        // unique index enforces it.
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE rides ADD COLUMN ride_uuid TEXT")
+            db.execSQL(
+                "UPDATE rides SET ride_uuid = lower(hex(randomblob(16))) " +
+                    "WHERE ride_uuid IS NULL"
+            )
+            db.execSQL(
+                "CREATE UNIQUE INDEX IF NOT EXISTS rides_ride_uuid ON rides (ride_uuid)"
+            )
+        }
     }
 
     fun insertRide(host: String, startedAt: Long): Long =
@@ -152,6 +167,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             "rides",
             null,
             ContentValues().apply {
+                put("ride_uuid", UUID.randomUUID().toString())
                 put("host", host)
                 put("started_at", startedAt)
             },
@@ -400,12 +416,12 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
 
     override fun watermark(scooterId: ByteArray): Long = readWatermark(readableDatabase, scooterId)
 
-    private fun readWatermark(db: SQLiteDatabase, scooterId: ByteArray): Long =
+    internal fun readWatermark(db: SQLiteDatabase, scooterId: ByteArray): Long =
         db.rawQuery(SyncSchema.SQL_READ_WATERMARK, arrayOf(Hex.encode(scooterId))).use { cursor ->
             if (cursor.moveToFirst()) cursor.getLong(0) else 0L
         }
 
-    private fun advanceWatermark(db: SQLiteDatabase, scooterId: ByteArray, from: Long): Long {
+    internal fun advanceWatermark(db: SQLiteDatabase, scooterId: ByteArray, from: Long): Long {
         val walker = ContiguousWatermark.Walker(from)
         db.rawQuery(
             SyncSchema.SQL_SEQUENCES_ABOVE,
@@ -418,7 +434,7 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         return walker.watermark
     }
 
-    private fun writeWatermark(db: SQLiteDatabase, scooterId: ByteArray, value: Long, now: Long) {
+    internal fun writeWatermark(db: SQLiteDatabase, scooterId: ByteArray, value: Long, now: Long) {
         db.execSQL(
             SyncSchema.SQL_WRITE_WATERMARK,
             arrayOf<Any>(Hex.encode(scooterId), value, now),
@@ -729,8 +745,8 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     private companion object {
         const val DATABASE_NAME = "s1scope_rides.db"
 
-        /** v6 adds the coulomb-counting columns and battery-estimates table. */
-        const val DATABASE_VERSION = 6
+        /** v7 adds the stable ride UUID used by history backup/restore. */
+        const val DATABASE_VERSION = 7
 
         /** Below this a session never moved. */
         const val MIN_RIDE_SPEED_KMH = 0.5

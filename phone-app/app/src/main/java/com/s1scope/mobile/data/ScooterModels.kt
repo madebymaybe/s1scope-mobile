@@ -47,7 +47,6 @@ data class ScooterState(
     val packTemperatureMaxC: Double? = null,
     val pduTemperatureC: Double? = null,
     val balancingTemperatureC: Double? = null,
-    val chargingRatePercent: Double? = null,
     val charging: Boolean? = null,
     val chargerPluggedIn: Boolean? = null,
     val chargeTimeTo80SlowMin: Double? = null,

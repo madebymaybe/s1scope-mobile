@@ -2,13 +2,16 @@ package com.s1scope.mobile.ui
 
 import com.s1scope.mobile.data.ScooterState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * Fixed-row contract: every section always renders the same labels in the
- * same order, with "–" for unreported values, so a poll that drops a field
- * cannot add/remove a row and shift the list (the home-screen flicker).
+ * same order for a given mode, with "–" for unreported values, so a poll that
+ * drops a field cannot add/remove a row and shift the list (the home-screen
+ * flicker). Basic mode shows the compact core; advanced mode restores all
+ * hidden detail.
  */
 class TelemetryItemsTest {
 
@@ -35,7 +38,6 @@ class TelemetryItemsTest {
         packTemperatureMaxC = 31.0,
         pduTemperatureC = 32.0,
         balancingTemperatureC = 28.0,
-        chargingRatePercent = 12.0,
         charging = false,
         chargerPluggedIn = false,
         chargeTimeTo80SlowMin = 40.0,
@@ -68,12 +70,33 @@ class TelemetryItemsTest {
 
     @Test
     fun `empty state still returns the full fixed row sets`() {
-        assertEquals(BATTERY_LABELS, batteryItems(empty).map { it.first })
-        assertEquals(CHARGING_LABELS, chargingItems(empty).map { it.first })
+        assertEquals(BATTERY_BASIC_LABELS, batteryItems(empty).map { it.first })
+        assertEquals(CHARGING_BASIC_LABELS, chargingItems(empty).map { it.first })
         assertEquals(TEMPERATURE_LABELS, temperatureItems(empty).map { it.first })
         assertEquals(VEHICLE_LABELS, vehicleItems(empty).map { it.first })
         assertEquals(LINK_LABELS, linkItems(empty).map { it.first })
-        assertEquals(LOCATION_LABELS, locationItems(empty).map { it.first })
+        assertEquals(LOCATION_BASIC_LABELS, locationItems(empty).map { it.first })
+    }
+
+    @Test
+    fun `advanced mode returns the full expanded row sets`() {
+        assertEquals(
+            BATTERY_ADVANCED_LABELS,
+            batteryItems(empty, showAdvanced = true).map { it.first },
+        )
+        assertEquals(
+            CHARGING_ADVANCED_LABELS,
+            chargingItems(empty, showAdvanced = true).map { it.first },
+        )
+        assertEquals(
+            LOCATION_ADVANCED_LABELS,
+            locationItems(empty, showAdvanced = true).map { it.first },
+        )
+        // Advanced only adds location rows, and never brings back charging rate.
+        assertTrue(locationItems(empty, showAdvanced = true).size > locationItems(empty).size)
+        assertFalse(
+            chargingItems(empty, showAdvanced = true).any { it.first == "Charging rate" }
+        )
     }
 
     @Test
@@ -89,21 +112,28 @@ class TelemetryItemsTest {
         assertEquals(vehicleItems(full).map { it.first }, vehicleItems(empty).map { it.first })
         assertEquals(linkItems(full).map { it.first }, linkItems(empty).map { it.first })
         assertEquals(locationItems(full).map { it.first }, locationItems(empty).map { it.first })
+        assertEquals(
+            batteryItems(full, showAdvanced = true).map { it.first },
+            batteryItems(empty, showAdvanced = true).map { it.first },
+        )
     }
 
     @Test
     fun `null values render as the placeholder, present values render formatted`() {
         val battery = batteryItems(empty).toMap()
         assertEquals(TELEMETRY_PLACEHOLDER, battery["State of charge"])
-        assertEquals(TELEMETRY_PLACEHOLDER, battery["SoC source"])
-        // Battery health keeps its explanatory text instead of the dash.
-        assertEquals("Not reported", battery["Battery health"])
+        assertEquals(TELEMETRY_PLACEHOLDER, battery["Estimated SoH"])
         assertEquals(TELEMETRY_PLACEHOLDER, battery["Pack voltage"])
+        assertEquals(TELEMETRY_PLACEHOLDER, battery["Cell delta"])
 
-        val fullBattery = batteryItems(full).toMap()
+        val fullBattery = batteryItems(full, estimatedSoHPercent = 91.2).toMap()
         assertEquals("82.5 %", fullBattery["State of charge"])
-        assertEquals("Display_SoC", fullBattery["SoC source"])
-        assertEquals("97.5 %", fullBattery["Battery health"])
+        assertEquals("91.2 %", fullBattery["Estimated SoH"])
+
+        val advancedBattery = batteryItems(full, showAdvanced = true).toMap()
+        assertEquals("Display_SoC", advancedBattery["SoC source"])
+        assertEquals("97.5 %", advancedBattery["BMS reported SoH"])
+        assertEquals("Not reported", batteryItems(empty, showAdvanced = true).toMap()["BMS reported SoH"])
 
         val charging = chargingItems(empty).toMap()
         assertEquals(TELEMETRY_PLACEHOLDER, charging["Charging"])
@@ -113,23 +143,68 @@ class TelemetryItemsTest {
     @Test
     fun `labels are unique within each section for keyed rows`() {
         listOf(
-            batteryItems(empty), chargingItems(empty), temperatureItems(empty),
-            vehicleItems(empty), linkItems(empty), locationItems(empty),
+            batteryItems(empty), batteryItems(empty, showAdvanced = true),
+            chargingItems(empty), chargingItems(empty, showAdvanced = true),
+            temperatureItems(empty),
+            vehicleItems(empty), linkItems(empty),
+            locationItems(empty), locationItems(empty, showAdvanced = true),
         ).forEach { rows ->
             assertEquals(rows.map { it.first }.toSet().size, rows.size)
         }
         assertTrue(vehicleItems(empty).toMap()["Faults"] == "None")
     }
 
+    @Test
+    fun `basic battery and charging rows hide the advanced detail`() {
+        assertTrue(
+            batteryItems(empty, showAdvanced = true).map { it.first }
+                .containsAll(batteryItems(empty).map { it.first })
+        )
+        assertEquals(
+            setOf("State of charge", "Estimated SoH", "Pack voltage", "Cell delta"),
+            batteryItems(empty).map { it.first }.toSet(),
+        )
+        assertEquals(
+            setOf(
+                "Charging", "Charger plugged in", "Charging power",
+                "Time to 80% (slow)", "Time to full (slow)",
+            ),
+            chargingItems(empty).map { it.first }.toSet(),
+        )
+        assertFalse(chargingItems(empty, showAdvanced = true).any { it.first == "Charging rate" })
+    }
+
+    @Test
+    fun `ignored faults are filtered individually and new faults still show`() {
+        val active = listOf("BMS_Overvoltage", "MCU_Overheat")
+        assertEquals(active, unignoredFaults(active, emptySet()))
+        assertEquals(
+            listOf("MCU_Overheat"),
+            unignoredFaults(active, setOf("BMS_Overvoltage")),
+        )
+        assertEquals(
+            listOf("NEW_FAULT"),
+            unignoredFaults(active + "NEW_FAULT", setOf("BMS_Overvoltage", "MCU_Overheat")),
+        )
+        assertTrue(unignoredFaults(active, active.toSet()).isEmpty())
+    }
+
     private companion object {
-        val BATTERY_LABELS = listOf(
-            "State of charge", "SoC source", "Battery health", "Pack voltage",
-            "Battery current", "Motor current", "Cell voltage min",
+        val BATTERY_BASIC_LABELS = listOf(
+            "State of charge", "Estimated SoH", "Pack voltage", "Cell delta",
+        )
+        val BATTERY_ADVANCED_LABELS = listOf(
+            "State of charge", "Estimated SoH", "SoC source", "BMS reported SoH",
+            "Pack voltage", "Battery current", "Motor current", "Cell voltage min",
             "Cell voltage max", "Cell delta", "Range eco", "Range sport",
         )
-        val CHARGING_LABELS = listOf(
+        val CHARGING_BASIC_LABELS = listOf(
             "Charging", "Charger plugged in", "Charging power",
-            "Charging current", "Charging voltage", "Charging rate",
+            "Time to 80% (slow)", "Time to full (slow)",
+        )
+        val CHARGING_ADVANCED_LABELS = listOf(
+            "Charging", "Charger plugged in", "Charging power",
+            "Charging current", "Charging voltage",
             "Time to 80% (slow)", "Time to full (slow)",
         )
         val TEMPERATURE_LABELS = listOf(
@@ -143,7 +218,8 @@ class TelemetryItemsTest {
             "Last frame id", "Last vehicle frame", "Service version",
             "Scooter updated at",
         )
-        val LOCATION_LABELS = listOf(
+        val LOCATION_BASIC_LABELS = listOf("Latitude", "Longitude")
+        val LOCATION_ADVANCED_LABELS = listOf(
             "Latitude", "Longitude", "Accuracy", "Altitude", "Provider",
             "Fix age", "Speed", "Bearing",
         )

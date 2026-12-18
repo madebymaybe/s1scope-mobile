@@ -46,33 +46,64 @@ private fun MutableList<Pair<String, String>>.flag(
     )
 }
 
-fun batteryItems(state: ScooterState): List<Pair<String, String>> = buildList {
+/**
+ * Active faults the user has not permanently dismissed yet. Dismissal is per
+ * fault name: a new future fault still produces an alert.
+ */
+fun unignoredFaults(activeFaults: List<String>, ignoredFaults: Set<String>): List<String> =
+    activeFaults.filter { it.isNotBlank() && it !in ignoredFaults }
+
+/**
+ * Battery rows. With [showAdvanced] off only the compact core set is shown;
+ * [estimatedSoHPercent] comes from the coulomb-counting estimator and is
+ * rendered as a stable placeholder when there is not enough data yet.
+ */
+fun batteryItems(
+    state: ScooterState,
+    estimatedSoHPercent: Double? = null,
+    showAdvanced: Boolean = false,
+): List<Pair<String, String>> = buildList {
     metric("State of charge", state.batteryPercent, " %", 1)
-    add("SoC source" to (state.batteryPercentSource ?: TELEMETRY_PLACEHOLDER))
-    // The BMS does not implement SOH on every model; say so instead of
-    // showing a sentinel. The row itself is always present (and the value
-    // is hysteresis-held upstream), so it cannot flap in and out.
-    val health = state.batteryHealthPercent
-        ?.let { "%.1f %%".format(Locale.US, it) }
-        ?: "Not reported"
-    add("Battery health" to health)
+    add(
+        "Estimated SoH" to (estimatedSoHPercent
+            ?.let { "%.1f %%".format(Locale.US, it) }
+            ?: TELEMETRY_PLACEHOLDER),
+    )
+    if (showAdvanced) {
+        add("SoC source" to (state.batteryPercentSource ?: TELEMETRY_PLACEHOLDER))
+        // The BMS does not implement SOH on every model; say so instead of
+        // showing a sentinel. The row itself is always present (and the value
+        // is hysteresis-held upstream), so it cannot flap in and out.
+        val health = state.batteryHealthPercent
+            ?.let { "%.1f %%".format(Locale.US, it) }
+            ?: "Not reported"
+        add("BMS reported SoH" to health)
+    }
     metric("Pack voltage", state.packVoltage, " V", 1)
-    metric("Battery current", state.batteryCurrent, " A", 2)
-    metric("Motor current", state.motorCurrent, " A", 2)
-    metric("Cell voltage min", state.cellVoltageMinV, " V", 3)
-    metric("Cell voltage max", state.cellVoltageMaxV, " V", 3)
+    if (showAdvanced) {
+        metric("Battery current", state.batteryCurrent, " A", 2)
+        metric("Motor current", state.motorCurrent, " A", 2)
+        metric("Cell voltage min", state.cellVoltageMinV, " V", 3)
+        metric("Cell voltage max", state.cellVoltageMaxV, " V", 3)
+    }
     metric("Cell delta", state.cellVoltageDeltaMv, " mV", 0)
-    metric("Range eco", state.rangeEcoKm, " km", 1)
-    metric("Range sport", state.rangeSportKm, " km", 1)
+    if (showAdvanced) {
+        metric("Range eco", state.rangeEcoKm, " km", 1)
+        metric("Range sport", state.rangeSportKm, " km", 1)
+    }
 }
 
-fun chargingItems(state: ScooterState): List<Pair<String, String>> = buildList {
+fun chargingItems(
+    state: ScooterState,
+    showAdvanced: Boolean = false,
+): List<Pair<String, String>> = buildList {
     flag("Charging", state.charging)
     flag("Charger plugged in", state.chargerPluggedIn)
     metric("Charging power", state.chargingPowerW, " W", 0)
-    metric("Charging current", state.chargingCurrentA, " A", 2)
-    metric("Charging voltage", state.chargingVoltageV, " V", 1)
-    metric("Charging rate", state.chargingRatePercent, " %", 0)
+    if (showAdvanced) {
+        metric("Charging current", state.chargingCurrentA, " A", 2)
+        metric("Charging voltage", state.chargingVoltageV, " V", 1)
+    }
     metric("Time to 80% (slow)", state.chargeTimeTo80SlowMin, " min", 0)
     metric("Time to full (slow)", state.chargeTimeToFullSlowMin, " min", 0)
 }
@@ -111,7 +142,10 @@ fun linkItems(state: ScooterState): List<Pair<String, String>> = buildList {
     add("Scooter updated at" to (state.updatedAt ?: TELEMETRY_PLACEHOLDER))
 }
 
-fun locationItems(state: ScooterState): List<Pair<String, String>> = buildList {
+fun locationItems(
+    state: ScooterState,
+    showAdvanced: Boolean = false,
+): List<Pair<String, String>> = buildList {
     add(
         "Latitude" to (state.latitude
             ?.let { ScooterLocationUri.formatCoordinate(it) }
@@ -122,6 +156,7 @@ fun locationItems(state: ScooterState): List<Pair<String, String>> = buildList {
             ?.let { ScooterLocationUri.formatCoordinate(it) }
             ?: TELEMETRY_PLACEHOLDER),
     )
+    if (!showAdvanced) return@buildList
     add(
         "Accuracy" to (state.locationAccuracyM
             ?.let { "%.1f m".format(Locale.US, it) }

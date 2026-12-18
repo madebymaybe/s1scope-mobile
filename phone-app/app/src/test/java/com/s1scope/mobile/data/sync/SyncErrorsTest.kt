@@ -23,6 +23,19 @@ class SyncErrorsTest {
     }
 
     @Test
+    fun `local phone id mismatch is retryable while provisioning the new phone`() {
+        val result = SyncErrors.classify(
+            Status.UNAVAILABLE
+                .withDescription("this scooter serves a different phone; retry after provisioning")
+                .asException(),
+        )
+
+        assertEquals(SyncErrors.Kind.TRANSIENT, result.kind)
+        assertEquals(SyncErrors.Reason.NETWORK, result.reason)
+        assertNull(result.userMessage)
+    }
+
+    @Test
     fun `raw IOException is transient`() {
         val result = SyncErrors.classify(IOException("broken pipe"))
 

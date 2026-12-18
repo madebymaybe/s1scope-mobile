@@ -44,7 +44,7 @@ fun ChargeHistoryScreen(viewModel: AppViewModel, onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Charge history") },
+                title = { Text("Charging history") },
                 navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
             )
         },

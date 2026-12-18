@@ -76,6 +76,11 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // Argon2id for encrypted history backups (SECURITY_CONTRACT "History
+    // backup"); ChaCha20-Poly1305 itself comes from the platform provider.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    // QR pairing-code scanning (decoded from a camera photo; no camera permission needed).
+    implementation("com.google.zxing:core:3.5.3")
 
     // In-app OpenStreetMap for the live scooter location (no API key; tiles
     // are fetched from the public OSM tile service and cached on disk).

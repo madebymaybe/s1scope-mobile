@@ -51,12 +51,16 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
             requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    val backDestination = backTarget(
-        screen,
-        viewModel.isConnected,
-        hasConfiguredSession = viewModel.hasConfiguredSession,
-        explicitlyDisconnected = viewModel.explicitlyDisconnected || !setupComplete,
-    )
+    val backDestination = if (screen == AppScreen.CONNECT) {
+        connectionBackTarget(setupComplete)
+    } else {
+        backTarget(
+            screen,
+            viewModel.isConnected,
+            hasConfiguredSession = viewModel.hasConfiguredSession,
+            explicitlyDisconnected = viewModel.explicitlyDisconnected || !setupComplete,
+        )
+    }
 
     // Connecting (including a successful startup auto-reconnect) enters the
     // live screen. Losing the LAN connection returns to the form only with
@@ -95,12 +99,17 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
     fun navigateBack() {
         if (screen == AppScreen.RIDE_DETAIL) viewModel.closeRideDetail()
         if (screen == AppScreen.SYNCED_DETAIL) viewModel.closeSyncedDetail()
-        screen = backTarget(
-            screen,
-            viewModel.isConnected,
-            hasConfiguredSession = viewModel.hasConfiguredSession,
-            explicitlyDisconnected = viewModel.explicitlyDisconnected,
-        ) ?: return
+        val destination = if (screen == AppScreen.CONNECT) {
+            connectionBackTarget(setupComplete)
+        } else {
+            backTarget(
+                screen,
+                viewModel.isConnected,
+                hasConfiguredSession = viewModel.hasConfiguredSession,
+                explicitlyDisconnected = viewModel.explicitlyDisconnected,
+            )
+        }
+        screen = destination ?: return
     }
 
     BackHandler(enabled = backDestination != null) { navigateBack() }
@@ -108,8 +117,8 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
     when (screen) {
         AppScreen.CONNECT -> ConnectionScreen(
             viewModel = viewModel,
-            onHistory = { screen = AppScreen.HISTORY },
             onRelay = { screen = AppScreen.RELAY },
+            onBackup = { screen = AppScreen.BACKUP },
             // A first-time setup has nowhere to go back to; once configured,
             // the home screen's settings entry reopens this form.
             onBack = if (setupComplete) {
@@ -123,7 +132,6 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
         AppScreen.TELEMETRY -> TelemetryScreen(
             viewModel = viewModel,
             onHistory = { screen = AppScreen.HISTORY },
-            onRelay = { screen = AppScreen.RELAY },
             onSettings = { screen = AppScreen.CONNECT },
         )
 
@@ -157,6 +165,11 @@ fun S1ScopeApp(viewModel: AppViewModel = viewModel()) {
         )
 
         AppScreen.RELAY -> RelayScreen(
+            viewModel = viewModel,
+            onBack = { navigateBack() },
+        )
+
+        AppScreen.BACKUP -> BackupRestoreScreen(
             viewModel = viewModel,
             onBack = { navigateBack() },
         )

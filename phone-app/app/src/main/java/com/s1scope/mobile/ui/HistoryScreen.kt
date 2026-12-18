@@ -67,45 +67,44 @@ fun HistoryScreen(
             TopAppBar(
                 title = { Text("Ride history") },
                 navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
-                actions = {
-                    TextButton(onClick = onOpenCharging) { Text("Charging") }
-                    LogMenu()
-                },
             )
         },
     ) { padding ->
-        when {
-            viewModel.historyLoading &&
-                viewModel.rideSummaries.isEmpty() &&
-                viewModel.syncedSummaries.isEmpty() -> Box(
-                modifier = Modifier.padding(padding).fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator()
-            }
-
-            viewModel.rideSummaries.isEmpty() && viewModel.syncedSummaries.isEmpty() -> Box(
-                modifier = Modifier.padding(padding).fillMaxSize().padding(32.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    // The estimate card stays reachable (with its honest
-                    // empty state) even before any ride/sync exists.
-                    EstimatedBatteryHealthCard(
-                        estimates = viewModel.batteryHealthEstimates,
-                        nominalPackCapacityWh = viewModel.packCapacityWh,
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        "No rides recorded yet.\nConnect to the scooter to start one.",
-                        textAlign = TextAlign.Center,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+            HistoryQuickActions(onOpenCharging = onOpenCharging)
+            when {
+                viewModel.historyLoading &&
+                    viewModel.rideSummaries.isEmpty() &&
+                    viewModel.syncedSummaries.isEmpty() -> Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator()
                 }
-            }
 
-            else -> HistoryList(viewModel, padding, onOpenRide, onOpenSynced)
+                viewModel.rideSummaries.isEmpty() && viewModel.syncedSummaries.isEmpty() -> Box(
+                    modifier = Modifier.fillMaxSize().padding(32.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        // The estimate card stays reachable (with its honest
+                        // empty state) even before any ride/sync exists.
+                        EstimatedBatteryHealthCard(
+                            estimates = viewModel.batteryHealthEstimates,
+                            nominalPackCapacityWh = viewModel.packCapacityWh,
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            "No rides recorded yet.\nConnect to the scooter to start one.",
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                else -> HistoryList(viewModel, PaddingValues(0.dp), onOpenRide, onOpenSynced)
+            }
         }
     }
 }
@@ -137,9 +136,9 @@ private fun HistoryList(
             )
         }
 
-        item { SectionTitle("Synced from relay") }
+        item { SectionTitle("Synced history") }
         if (syncedEntries.isEmpty()) {
-            item { EmptyHint("Nothing synced from the relay yet.") }
+            item { EmptyHint("Nothing synced yet.") }
         } else {
             items(syncedEntries, key = { "sync-${it.summary.scooterIdHex}" }) { entry ->
                 SyncedCard(entry, onClick = { onOpenSynced(entry) })
@@ -198,7 +197,7 @@ internal fun EstimatedBatteryHealthCard(
                 )
                 Text(
                     "Estimated from charge data by counting charge in and out " +
-                        "of the pack. This is not the BMS \u201CBattery health\u201D reading.",
+                        "of the pack. This is not the \u201CBMS reported SoH\u201D reading.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -307,11 +306,35 @@ internal fun estimateRecentLine(estimate: BatteryHealthEstimate): String =
     ).joinToString(" · ")
 
 @Composable
-private fun LogMenu() {
+private fun HistoryQuickActions(onOpenCharging: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(
+            onClick = onOpenCharging,
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+        ) {
+            Text("Charging history", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        }
+        LogMenu(modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun LogMenu(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var expanded by remember { mutableStateOf(false) }
-    Box {
-        TextButton(onClick = { expanded = true }) { Text("Logs") }
+    Box(modifier) {
+        TextButton(
+            onClick = { expanded = true },
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+        ) {
+            Text("Logs", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(
                 text = { Text("Export logs") },
