@@ -34,7 +34,7 @@ fun shareLogs(context: Context) {
     }.apply {
         type = "text/plain"
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        putExtra(Intent.EXTRA_SUBJECT, "S1 Scope logs")
+        putExtra(Intent.EXTRA_SUBJECT, "S1Scope Mobile logs")
     }
     context.startActivity(Intent.createChooser(send, "Export logs"))
 }

@@ -202,7 +202,7 @@ class RideRecordingService : Service() {
 
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(presentation?.title ?: "S1 Scope")
+            .setContentTitle(presentation?.title ?: "S1Scope Mobile")
             .setContentText(presentation?.text ?: "")
             .setContentIntent(open)
             .setOngoing(true)

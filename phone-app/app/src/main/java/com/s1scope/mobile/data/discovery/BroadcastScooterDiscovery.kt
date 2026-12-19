@@ -23,7 +23,7 @@ object BroadcastDiscoveryRules {
     const val REPLY_PREFIX = "S1SCOPE_SCOOTER_V1"
 
     /** Display name for a scooter found over broadcast (mDNS has a real name). */
-    const val SERVICE_NAME = "S1 Scope"
+    const val SERVICE_NAME = "S1Scope Node"
 
     /**
      * Parses one reply datagram sent from [host]. Returns null for anything
