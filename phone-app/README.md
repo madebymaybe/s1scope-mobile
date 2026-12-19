@@ -1,9 +1,9 @@
 # S1 Scope - Android companion app
 
-Read-only Android companion for the S1 scooter's local LAN API. This is the
-**core-functionality MVP**: direct connection over the local network, live
-telemetry, a ride-session recorder and a ride history list. There is no relay
-and no end-to-end encryption yet.
+Android companion for the S1 scooter. It shows live telemetry, records rides
+and keeps ride history on the phone, and can sync through the optional relay.
+Relay streams use TLS and authenticated device identities; payload-level
+end-to-end encryption is not implemented yet.
 
 The app only ever issues `GET /api/v1/health`, `GET /api/v1/state` and
 `POST /api/v1/pair`. It never sends commands to the scooter.
@@ -35,6 +35,31 @@ $env:JAVA_HOME = "C:\Users\lenovo\jdk-25\jdk-25.0.5.1+2"
 
 The APK is written to
 `app\build\outputs\apk\debug\app-debug.apk`.
+
+### Release build and signing
+
+Release builds are signed with a stable release key so existing installs can
+update without uninstalling. Put the credentials in a git-ignored
+`keystore.properties` next to `settings.gradle.kts`, pointing at a keystore
+kept outside the repository:
+
+```properties
+storeFile=C:/path/to/s1scope-mobile-release.jks
+storePassword=...
+keyAlias=s1scope-mobile
+keyPassword=...
+```
+
+Back up the keystore and passwords separately; losing them prevents shipping
+updates to existing installs. Without `keystore.properties`, release builds
+are left unsigned. Bump `versionCode` and `versionName` for every published
+release, then run:
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest :app:assembleRelease
+```
+
+The signed APK is written to `app\build\outputs\apk\release\app-release.apk`.
 
 Unit tests:
 

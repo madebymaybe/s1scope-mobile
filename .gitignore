@@ -17,6 +17,11 @@ relay-data/
 *.db-shm
 relay.conf
 
+# Release signing (keystore lives outside the repository)
+keystore.properties
+*.jks
+*.keystore
+
 # Tooling
 .opencode/
 *.log

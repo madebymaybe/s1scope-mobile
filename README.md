@@ -27,9 +27,9 @@ This is one of three repositories split out of the earlier combined checkout:
   on the head unit), and the ride history lists rides recorded on the phone as
   well as rides synced from the relay.
 - `relay/` - an optional standalone Kotlin/JVM gRPC relay. It routes and
-  temporarily queues opaque, end-to-end-encrypted batches between a scooter and
-  its paired phones. It has no accounts and never parses, decrypts, or logs
-  payloads.
+  temporarily queues batches between a scooter and its paired phones. It has no
+  accounts. Relay streams use TLS and authenticated device identities;
+  payload-level end-to-end encryption is not implemented yet.
 
 Each subproject keeps its own README, Gradle wrapper, and `.gitignore`:
 [`phone-app/README.md`](phone-app/README.md) and
