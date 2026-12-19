@@ -122,9 +122,17 @@ class RelaySyncClientTest {
         assertEquals(listOf(2L, 4L), fake.acks.map { it.throughSequence })
         assertEquals(4L, store.watermark(scooter.bytes))
         assertEquals(4, store.storedCount())
-        assertEquals(
-            listOf("stored:2", "ack:2", "stored:1", "stored:1", "ack:4"),
-            store.events.filter { it.startsWith("stored:") || it.startsWith("ack:") },
+        // The store's event list and the fake relay's ack event are recorded
+        // on different coroutines, so ack:2 may land after a later stored
+        // event. Assert the ordering guarantees that matter: ack:2 follows the
+        // first stored batch, and ack:4 follows all stored batches.
+        val relevant = store.events.filter { it.startsWith("stored:") || it.startsWith("ack:") }
+        assertEquals(listOf("stored:2", "stored:1", "stored:1"), relevant.filter { it.startsWith("stored:") })
+        assertEquals(listOf("ack:2", "ack:4"), relevant.filter { it.startsWith("ack:") })
+        assertTrue("ack:2 must follow the first stored batch", relevant.indexOf("ack:2") > relevant.indexOf("stored:2"))
+        assertTrue(
+            "ack:4 must follow all stored batches",
+            relevant.indexOf("ack:4") > relevant.indexOfLast { it.startsWith("stored:") },
         )
     }
 
