@@ -73,14 +73,11 @@ The relay does not depend on the protocol composite build. See
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) has two jobs:
 
 - **phone-app** - JDK 25 (Temurin) and the Android SDK (platform 37); runs
-  `:app:assembleDebug :app:testDebugUnitTest`. The workflow checks both
-  repositories out as siblings so `../../s1scope-protocol` resolves, and it
-  needs a repository secret named **`S1SCOPE_PROTOCOL_TOKEN`**: a repo-scoped
-  personal access token with read access to the private
-  `madebymaybe/s1scope-protocol`. Without it the job stops with an explicit
-  "missing token" error instead of failing inside Gradle.
+  `:app:assembleDebug :app:testDebugUnitTest`. The workflow checks out the
+  public `s1scope-protocol` repository as a sibling so
+  `../../s1scope-protocol` resolves; it needs no repository secrets.
 - **relay** - JDK 25 only; runs `./gradlew build` in `relay/`. It has no protocol
-  dependency and needs no token.
+  dependency.
 
 GitHub Actions cannot be run locally; reproduce the jobs with:
 
