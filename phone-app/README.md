@@ -60,6 +60,11 @@ release, then run:
 ```
 
 The signed APK is written to `app\build\outputs\apk\release\app-release.apk`.
+Publish it from this repository as `s1scope-mobile-<version>-phone.apk` with a
+matching `.sha256` file, and update
+`madebymaybe/ola-ha-companion/docs/releases.json` so the in-app update check
+offers the new version. The app fetches that static manifest at launch and from
+**Settings → App updates**; updates always require user confirmation in Android.
 
 Unit tests:
 

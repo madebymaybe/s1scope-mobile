@@ -31,6 +31,8 @@ import com.s1scope.mobile.data.RideSummaryStats
 import com.s1scope.mobile.data.ScooterApi
 import com.s1scope.mobile.data.ScooterState
 import com.s1scope.mobile.data.SettingsStore
+import com.s1scope.mobile.data.UpdateChecker
+import com.s1scope.mobile.data.UpdateInfo
 import com.s1scope.mobile.data.ValidationResult
 import com.s1scope.mobile.data.backup.BackupException
 import com.s1scope.mobile.data.backup.HistoryBackup
@@ -267,6 +269,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var autoConnectJob: Job? = null
     var connectionError by mutableStateOf<String?>(null)
     var healthMessage by mutableStateOf<String?>(null)
+        private set
+
+    // In-app update check against the static release manifest.
+    var updateInfo by mutableStateOf<UpdateInfo?>(null)
+        private set
+    var checkingForUpdate by mutableStateOf(false)
+        private set
+    var updateCheckMessage by mutableStateOf<String?>(null)
+        private set
+    var updateDialogVisible by mutableStateOf(false)
         private set
     var isCheckingHealth by mutableStateOf(false)
         private set
@@ -524,6 +536,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // a fresh scooter install and an app-update key rotation without
         // any manual entry on either device.
         pushRelayKeysFromSavedSettings()
+        // Best-effort startup update check; never blocks startup or connection.
+        checkForUpdates(silent = true)
 
         // Mirror the service's state so the live screen, the notification and
         // history all describe the same ride.
@@ -2076,6 +2090,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             syncedDetailTotalRecords = total
             syncedDetailLoading = false
         }
+    }
+
+    /**
+     * Fetch the static release manifest and compare its versionCode with this
+     * build. [silent] is used at startup so a failed check produces no message;
+     * a manual check from Settings reports up-to-date/error.
+     */
+    fun checkForUpdates(silent: Boolean = false) {
+        if (checkingForUpdate) return
+        viewModelScope.launch {
+            checkingForUpdate = true
+            if (!silent) updateCheckMessage = null
+            val info = withContext(Dispatchers.IO) { UpdateChecker.fetch() }
+            checkingForUpdate = false
+            if (info == null) {
+                if (!silent) {
+                    updateCheckMessage =
+                        "Could not check for updates. Check your internet connection and try again."
+                }
+                return@launch
+            }
+            if (UpdateChecker.isNewer(BuildConfig.VERSION_CODE, info)) {
+                updateInfo = info
+                updateDialogVisible = true
+                updateCheckMessage = null
+            } else if (!silent) {
+                updateCheckMessage =
+                    "S1Scope Mobile is up to date (${BuildConfig.VERSION_NAME})."
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        updateDialogVisible = false
     }
 
     fun closeSyncedDetail() {

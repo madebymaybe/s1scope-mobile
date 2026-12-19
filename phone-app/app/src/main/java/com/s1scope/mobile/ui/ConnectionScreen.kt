@@ -1,5 +1,7 @@
 package com.s1scope.mobile.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.s1scope.mobile.AppViewModel
+import com.s1scope.mobile.BuildConfig
 import com.s1scope.mobile.ble.BlePermissions
 import com.s1scope.mobile.ble.BleProximityAdvertisingState
 import com.s1scope.mobile.ble.BleUnlockProgress
@@ -447,6 +450,65 @@ fun ConnectionScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Connection settings")
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("App updates") {
+                Text(
+                    "Installed: S1Scope Mobile ${BuildConfig.VERSION_NAME} " +
+                        "(build ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                viewModel.updateCheckMessage?.let { message ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                val update = viewModel.updateInfo
+                if (update != null && !viewModel.updateDialogVisible) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Update available: ${update.versionName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { viewModel.checkForUpdates() },
+                    enabled = !viewModel.checkingForUpdate,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (viewModel.checkingForUpdate) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = LocalContentColor.current,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Checking.")
+                    } else {
+                        Text("Check for updates")
+                    }
+                }
+                if (update != null && !viewModel.updateDialogVisible) {
+                    TextButton(
+                        onClick = {
+                            try {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(update.apkUrl)),
+                                )
+                            } catch (_: Exception) {
+                                // Best-effort; the release URL is documented in the user guide.
+                            }
+                        },
+                    ) { Text("Open download") }
                 }
             }
 
