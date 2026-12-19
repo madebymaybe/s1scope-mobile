@@ -1,4 +1,4 @@
-# S1 Scope - Android companion app
+# S1Scope Mobile - Android companion app
 
 Android companion for the S1 scooter. It shows live telemetry, records rides
 and keeps ride history on the phone, and can sync through the optional relay.
@@ -75,7 +75,7 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 1. Put the phone on the same Wi-Fi network (or scooter hotspot) as the head
    unit.
-2. Open **S1 Scope**. The scooter is found automatically over mDNS
+2. Open **S1Scope Mobile**. The scooter is found automatically over mDNS
    (`_ola-telemetry._tcp`) and a single result is preselected; tap another
    row to choose a different one if several are listed.
 3. Enter the 6-digit pairing code shown on the head unit and tap

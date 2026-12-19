@@ -125,7 +125,7 @@ fun ConnectionScreen(
                 TextButton(onClick = onBack) { Text("Back") }
             }
             Text(
-                "S1 SCOPE",
+                "S1SCOPE",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary,

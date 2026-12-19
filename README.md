@@ -1,22 +1,23 @@
-# s1scope-mobile
+# S1Scope Mobile
 
 [![CI](https://github.com/madebymaybe/s1scope-mobile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/madebymaybe/s1scope-mobile/actions/workflows/ci.yml)
 
-The Android companion app for the S1 scooter, plus the optional self-hosted
-relay that forwards encrypted telemetry between the scooter and paired phones.
+The S1Scope Mobile Android phone app for the S1 scooter, plus the optional
+self-hosted S1Scope Relay that routes readings between the scooter and paired
+phones.
 
 This is one of three repositories split out of the earlier combined checkout:
 
 | Repository | Contents |
 |------------|----------|
-| [s1scope-node](https://github.com/madebymaybe/s1scope-node) | Android head-unit service |
-| **s1scope-mobile** (this one) | Android companion app and optional relay |
+| [s1scope-node](https://github.com/madebymaybe/s1scope-node) | S1Scope Node Android head-unit service |
+| **s1scope-mobile** (this one) | S1Scope Mobile Android phone app and optional S1Scope Relay |
 | [s1scope-protocol](https://github.com/madebymaybe/s1scope-protocol) | Shared record/protocol code and design documents |
-| [ola-ha](https://github.com/madebymaybe/ola-ha) | Home Assistant integration |
+| [ola-ha](https://github.com/madebymaybe/ola-ha) | S1Scope for Home Assistant integration (legacy repo name) |
 
 ## Layout
 
-- `phone-app/` - the Android companion app. It connects to the scooter's local
+- `phone-app/` - the S1Scope Mobile Android phone app. It connects to the scooter's local
   LAN API, shows live telemetry, records ride sessions, lists ride history, and
   can sync through a relay. It only issues `GET /api/v1/health`,
   `GET /api/v1/state`, and `POST /api/v1/pair`; it never sends commands to the
@@ -26,7 +27,7 @@ This is one of three repositories split out of the earlier combined checkout:
   Relay settings show this phone's routing-only phone ID (the value provisioned
   on the head unit), and the ride history lists rides recorded on the phone as
   well as rides synced from the relay.
-- `relay/` - an optional standalone Kotlin/JVM gRPC relay. It routes and
+- `relay/` - the optional standalone S1Scope Relay (Kotlin/JVM gRPC). It routes and
   temporarily queues batches between a scooter and its paired phones. It has no
   accounts. Relay streams use TLS and authenticated device identities;
   payload-level end-to-end encryption is not implemented yet.

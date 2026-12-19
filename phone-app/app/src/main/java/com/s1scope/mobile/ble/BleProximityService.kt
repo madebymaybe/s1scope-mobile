@@ -402,7 +402,7 @@ class BleProximityService : Service() {
         }
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("S1 Scope proximity unlock")
+            .setContentTitle("S1Scope proximity unlock")
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)
