@@ -95,6 +95,17 @@ class SettingsStore(context: Context) {
     }
 
     /**
+     * Epoch ms of the last phone-app update check (0 = never). The silent
+     * startup check is throttled against this so launches do not hit the
+     * release manifest on every cold start; a manual check always runs.
+     */
+    fun lastUpdateCheckAtMillis(): Long = prefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L)
+
+    fun setLastUpdateCheckAtMillis(atMillis: Long) {
+        prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_AT, atMillis).apply()
+    }
+
+    /**
      * Fault names the user has permanently dismissed. Each fault is notified
      * once; a later new fault name is not covered by an earlier dismissal.
      */
@@ -286,6 +297,7 @@ class SettingsStore(context: Context) {
         const val KEY_RECORDING_ENABLED = "recording_enabled"
         const val KEY_PACK_CAPACITY_WH = "pack_capacity_wh"
         const val KEY_ADVANCED_DETAILS_ENABLED = "advanced_details_enabled"
+        const val KEY_LAST_UPDATE_CHECK_AT = "last_update_check_at_ms"
         const val KEY_IGNORED_FAULTS = "ignored_faults"
         const val KEY_BLE_SECRET_HEX = "ble_secret_hex"
         const val KEY_BLE_PROXIMITY_COUNTER = "ble_proximity_counter"

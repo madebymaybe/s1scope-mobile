@@ -56,6 +56,17 @@ object UpdateChecker {
     fun isNewer(currentVersionCode: Int, info: UpdateInfo): Boolean =
         info.versionCode > currentVersionCode
 
+    /** Minimum gap between silent (startup) update checks: about 3 days. */
+    const val SILENT_CHECK_INTERVAL_MS: Long = 72L * 60L * 60L * 1000L
+
+    /**
+     * True when a silent startup check is due: never checked, or the last
+     * check was at least [SILENT_CHECK_INTERVAL_MS] ago. Manual checks from
+     * Settings bypass the throttle entirely.
+     */
+    fun isSilentCheckDue(lastCheckAtMillis: Long, nowMillis: Long): Boolean =
+        lastCheckAtMillis <= 0L || nowMillis - lastCheckAtMillis >= SILENT_CHECK_INTERVAL_MS
+
     fun fetch(url: String = MANIFEST_URL, timeoutMs: Int = 5000, component: String = "mobile"): UpdateInfo? {
         var connection: HttpURLConnection? = null
         return try {

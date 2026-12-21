@@ -559,7 +559,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // a fresh scooter install and an app-update key rotation without
         // any manual entry on either device.
         pushRelayKeysFromSavedSettings()
-        // Best-effort startup update check; never blocks startup or connection.
+        // Best-effort startup update check (~every 3 days, throttled);
+        // never blocks startup or connection.
         checkForUpdates(silent = true)
 
         // Mirror the service's state so the live screen, the notification and
@@ -2119,9 +2120,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * Fetch the static release manifest and compare its versionCode with this
      * build. [silent] is used at startup so a failed check produces no message;
      * a manual check from Settings reports up-to-date/error.
+     *
+     * Silent checks are throttled to roughly once every 3 days (persisted in
+     * [SettingsStore]) so cold starts do not hit the manifest every launch;
+     * a manual check always runs and re-arms the throttle.
      */
     fun checkForUpdates(silent: Boolean = false) {
         if (checkingForUpdate) return
+        val now = System.currentTimeMillis()
+        if (silent && !UpdateChecker.isSilentCheckDue(settingsStore.lastUpdateCheckAtMillis(), now)) return
+        settingsStore.setLastUpdateCheckAtMillis(now)
         viewModelScope.launch {
             checkingForUpdate = true
             if (!silent) updateCheckMessage = null

@@ -52,6 +52,16 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun `silent check is due only after the throttle interval`() {
+        val hour = 60L * 60L * 1000L
+        val last = 1_000_000L
+        assertTrue(UpdateChecker.isSilentCheckDue(0L, last))
+        assertFalse(UpdateChecker.isSilentCheckDue(last, last + 71 * hour))
+        assertTrue(UpdateChecker.isSilentCheckDue(last, last + 72 * hour))
+        assertTrue(UpdateChecker.isSilentCheckDue(last, last + 96 * hour))
+    }
+
+    @Test
     fun `newer compares version codes`() {
         val info = UpdateInfo(4, "0.1.3", "https://a", "https://b", "")
 
