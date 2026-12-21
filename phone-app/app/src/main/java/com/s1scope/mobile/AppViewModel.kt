@@ -31,6 +31,7 @@ import com.s1scope.mobile.data.RideSummaryStats
 import com.s1scope.mobile.data.ScooterApi
 import com.s1scope.mobile.data.ScooterState
 import com.s1scope.mobile.data.SettingsStore
+import com.s1scope.mobile.data.NodeInstaller
 import com.s1scope.mobile.data.UpdateChecker
 import com.s1scope.mobile.data.UpdateInfo
 import com.s1scope.mobile.data.ValidationResult
@@ -280,6 +281,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var updateDialogVisible by mutableStateOf(false)
         private set
+
+    // Installing/updating S1Scope Node on the scooter from this phone (ADB).
+    var nodeHostInput by mutableStateOf("")
+    var nodeReleaseInfo by mutableStateOf<UpdateInfo?>(null)
+        private set
+    var nodeInstalled by mutableStateOf<NodeInstaller.InstalledNode?>(null)
+        private set
+    var nodeStatusChecked by mutableStateOf(false)
+        private set
+    var nodeBusy by mutableStateOf(false)
+        private set
+    var nodeProgress by mutableStateOf<Float?>(null)
+        private set
+    var nodeStage by mutableStateOf<String?>(null)
+        private set
+    var nodeMessage by mutableStateOf<String?>(null)
+        private set
+    var nodeIsError by mutableStateOf(false)
+        private set
+    var nodeAdbPublicKey by mutableStateOf<String?>(null)
+        private set
+    private var nodeJob: Job? = null
     var isCheckingHealth by mutableStateOf(false)
         private set
     var scooterState by mutableStateOf<ScooterState?>(null)
@@ -2102,6 +2125,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             checkingForUpdate = true
             if (!silent) updateCheckMessage = null
+            if (nodeReleaseInfo == null) {
+                nodeReleaseInfo = withContext(Dispatchers.IO) {
+                    UpdateChecker.fetch(timeoutMs = 8000, component = "node")
+                }
+            }
             val info = withContext(Dispatchers.IO) { UpdateChecker.fetch() }
             checkingForUpdate = false
             if (info == null) {
@@ -2124,6 +2152,166 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissUpdateDialog() {
         updateDialogVisible = false
+    }
+
+    // -- Installing/updating S1Scope Node from this phone -------------------
+
+    private fun resolveNodeHost(): String =
+        nodeHostInput.trim()
+            .ifBlank { hostInput.trim() }
+            .ifBlank { settingsStore.load().host }
+            .ifBlank { discovery.state.value.scooters.firstOrNull()?.host.orEmpty() }
+
+    /** Seed the Node-install host field from the saved/discovered scooter once. */
+    fun seedNodeHost() {
+        if (nodeHostInput.isBlank()) nodeHostInput = resolveNodeHost()
+    }
+
+    private fun loadNodeAdbKey() {
+        viewModelScope.launch {
+            nodeAdbPublicKey = withContext(Dispatchers.IO) {
+                runCatching { NodeInstaller.publicKeyLine(getApplication()) }.getOrNull()
+            }
+        }
+    }
+
+    /** Fetch the manifest's Node release (also fetched by [checkForUpdates]). */
+    fun refreshNodeRelease() {
+        if (nodeReleaseInfo != null) return
+        viewModelScope.launch {
+            nodeReleaseInfo = withContext(Dispatchers.IO) {
+                UpdateChecker.fetch(timeoutMs = 8000, component = "node")
+            }
+        }
+    }
+
+    /** Read the Node version installed on the scooter over ADB, if reachable. */
+    fun checkNodeOnScooter() {
+        if (nodeBusy) return
+        val host = resolveNodeHost()
+        if (host.isBlank()) {
+            nodeMessage = "Enter the scooter's address first (same Wi-Fi as the scooter), then check again."
+            nodeIsError = true
+            return
+        }
+        nodeHostInput = host
+        nodeBusy = true
+        nodeStage = "Checking the scooter…"
+        nodeMessage = null
+        nodeIsError = false
+        nodeJob = viewModelScope.launch {
+            when (val result = NodeInstaller.nodeStatus(getApplication(), host)) {
+                is NodeInstaller.StatusResult.Ok -> {
+                    nodeInstalled = result.installed
+                    nodeStatusChecked = true
+                    nodeMessage = if (result.installed == null) {
+                        "S1Scope Node is not installed on this scooter yet."
+                    } else {
+                        "S1Scope Node ${result.installed.versionName} is installed on this scooter."
+                    }
+                }
+                NodeInstaller.StatusResult.Unauthorized -> {
+                    nodeStatusChecked = true
+                    nodeMessage = "This phone is not authorized for ADB on this scooter yet. " +
+                        "Use “Set up scooter access” below."
+                    nodeIsError = true
+                    loadNodeAdbKey()
+                }
+                is NodeInstaller.StatusResult.Unreachable -> {
+                    nodeMessage = "Could not reach the scooter at $host. Join the same Wi-Fi as the scooter and try again."
+                    nodeIsError = true
+                }
+            }
+            nodeBusy = false
+            nodeStage = null
+        }
+    }
+
+    /** Authorize this phone's ADB key on the scooter (preserving other keys). */
+    fun setupNodeAdbAccess() {
+        if (nodeBusy) return
+        val host = resolveNodeHost()
+        if (host.isBlank()) {
+            nodeMessage = "Enter the scooter's address first (same Wi-Fi as the scooter), then try again."
+            nodeIsError = true
+            return
+        }
+        nodeHostInput = host
+        nodeBusy = true
+        nodeStage = "Setting up scooter access…"
+        nodeMessage = null
+        nodeIsError = false
+        nodeJob = viewModelScope.launch {
+            val error = NodeInstaller.setupAdbAccess(getApplication(), host)
+            nodeBusy = false
+            nodeStage = null
+            if (error == null) {
+                nodeMessage = "Scooter access is set up. Now check or install S1Scope Node."
+                checkNodeOnScooter()
+            } else {
+                nodeMessage = error
+                nodeIsError = true
+                loadNodeAdbKey()
+            }
+        }
+    }
+
+    /** Download, verify, install/update and start S1Scope Node on the scooter. */
+    fun installOrUpdateNode() {
+        if (nodeBusy) return
+        val host = resolveNodeHost()
+        if (host.isBlank()) {
+            nodeMessage = "Enter the scooter's address first (same Wi-Fi as the scooter), then try again."
+            nodeIsError = true
+            return
+        }
+        nodeHostInput = host
+        nodeBusy = true
+        nodeProgress = null
+        nodeStage = "Checking for the latest S1Scope Node…"
+        nodeMessage = null
+        nodeIsError = false
+        nodeJob = viewModelScope.launch {
+            val info = nodeReleaseInfo ?: withContext(Dispatchers.IO) {
+                UpdateChecker.fetch(timeoutMs = 8000, component = "node")
+            }
+            if (info == null) {
+                nodeBusy = false
+                nodeStage = null
+                nodeMessage = "Could not check for the latest S1Scope Node. Check your internet connection and try again."
+                nodeIsError = true
+                return@launch
+            }
+            nodeReleaseInfo = info
+            val result = NodeInstaller.install(
+                context = getApplication(),
+                host = host,
+                info = info,
+                onStage = { nodeStage = it },
+                onProgress = NodeInstaller.Progress { nodeProgress = it },
+            )
+            nodeBusy = false
+            nodeStage = null
+            nodeProgress = null
+            when (result) {
+                is NodeInstaller.InstallResult.Success -> {
+                    nodeInstalled = result.installed
+                    nodeStatusChecked = true
+                    nodeMessage = "S1Scope Node ${result.installed.versionName} is installed and starting on the scooter. " +
+                        "Pair with the code on its dash."
+                }
+                NodeInstaller.InstallResult.Unauthorized -> {
+                    nodeMessage = "The scooter still does not accept this phone. " +
+                        "Use “Set up scooter access”, or authorize this phone's key below from a computer."
+                    nodeIsError = true
+                    loadNodeAdbKey()
+                }
+                is NodeInstaller.InstallResult.Failed -> {
+                    nodeMessage = result.message
+                    nodeIsError = true
+                }
+            }
+        }
     }
 
     fun closeSyncedDetail() {

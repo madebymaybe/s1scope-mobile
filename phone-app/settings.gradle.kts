@@ -10,6 +10,11 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // Kadb's pairing code depends on spake2-java, published only there.
+        maven {
+            url = uri("https://jitpack.io")
+            content { includeGroup("com.github.Flyfish233") }
+        }
     }
 }
 rootProject.name = "S1Scope"

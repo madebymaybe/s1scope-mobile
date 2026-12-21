@@ -10,6 +10,8 @@ data class UpdateInfo(
     val apkUrl: String,
     val releaseUrl: String,
     val notes: String,
+    /** Lowercase hex SHA-256 of the APK, when the manifest publishes one. */
+    val sha256: String = "",
 )
 
 /**
@@ -44,6 +46,7 @@ object UpdateChecker {
                 apkUrl = apkUrl,
                 releaseUrl = releaseUrl,
                 notes = notes,
+                sha256 = obj.optString("sha256").trim().lowercase(),
             )
         } catch (_: Exception) {
             null
@@ -53,7 +56,7 @@ object UpdateChecker {
     fun isNewer(currentVersionCode: Int, info: UpdateInfo): Boolean =
         info.versionCode > currentVersionCode
 
-    fun fetch(url: String = MANIFEST_URL, timeoutMs: Int = 5000): UpdateInfo? {
+    fun fetch(url: String = MANIFEST_URL, timeoutMs: Int = 5000, component: String = "mobile"): UpdateInfo? {
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -74,7 +77,7 @@ object UpdateChecker {
                 }
                 buffer.toString()
             }
-            parseManifest(text)
+            parseManifest(text, component)
         } catch (_: Exception) {
             null
         } finally {

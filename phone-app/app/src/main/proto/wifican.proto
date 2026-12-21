@@ -1,0 +1,29 @@
+// Trimmed wifican service definition: only ExecuteADBCommand, the single RPC
+// used to authorize this phone's ADB key on a fresh scooter. Field numbers
+// match the scooter's diagnostics_server binary. Source of truth:
+// ola-s1-pro-gen1/proto/wifican.proto (extracted from a Gen 1 head unit).
+
+syntax = "proto3";
+
+package wifican;
+
+option go_package = "./wifican";
+
+enum RespStatus {
+  RESP_NONE = 0;
+  RESP_SUCCESS = 1;
+  RESP_FAIL = 2;
+}
+
+message Command {
+  string cmd_msg = 1;
+}
+
+message Response {
+  RespStatus status = 1;
+  string status_msg = 2;
+}
+
+service WifiCanRpc {
+  rpc ExecuteADBCommand (Command) returns (Response);
+}

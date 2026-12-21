@@ -54,13 +54,39 @@ work is distributed under GPL-3.0.
    here: this project exposes a read-only HTTP API for Home Assistant. It does
    not replace the dashboard, and it never sends commands to the scooter.
 
+3. OpenDash Companion - phone app that installs OpenDash on a scooter by ADB.
+   Author: Abhijith Vijayan (abhijithvijayan)
+   Source: https://github.com/abhijithvijayan/opendash-companion
+   License: GNU General Public License v3.0
+
+   Used here (S1Scope Mobile's phone-side Node installer):
+   - The ADB-key provisioning approach over the scooter's diagnostics
+     service (WifiCanProvisioner.kt), the key-merging shell script, and the
+     ADB public-key encoding (AdbPubkey.kt) are adapted from OpenDash
+     Companion, keeping its rule of preserving every already-authorized key.
+   - phone-app/app/src/main/proto/wifican.proto is trimmed to the single
+     ExecuteADBCommand RPC, following OpenDash Companion's trimmed copy of
+     ola-s1-pro-gen1/proto/wifican.proto.
+
+4. Kadb - Kotlin ADB client library (ADB wire protocol, no adb binary).
+   Author: Flyfish Studio
+   Source: https://github.com/flyfishxu/kadb
+   License: Apache License 2.0 (see the library's LICENSE upstream)
+
+   Used here as a Gradle dependency (com.flyfishxu:kadb) for connecting to
+   the scooter's adbd over TCP, running shell commands, and streaming the
+   S1Scope Node APK to the installer.
+
 Modifications statement
 -----------------------
 This is a new implementation in Python and Kotlin, written to be read-only.
-Compared with the upstream projects it has no ADB, shell, CAN-write,
-lock/unlock, or vehicle-control path. Both proto files are included so the wire
-format is documented: the write and ADB RPCs in the gateway copy are never
-called, and the Android copy omits them entirely.
+Compared with the upstream projects the gateway/relay paths have no ADB,
+shell, CAN-write, lock/unlock, or vehicle-control path. The one exception is
+S1Scope Mobile's onboarding installer, which uses ADB only to install or
+update S1Scope Node on the owner's own scooter (including authorizing this
+phone's ADB key, preserving existing keys) — it sends no vehicle commands.
+Both proto files are included so the wire format is documented: the write
+RPCs in the gateway copy are never called.
 
 Redistribution
 --------------

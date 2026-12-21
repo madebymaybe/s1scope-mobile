@@ -30,6 +30,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -45,7 +46,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -148,6 +151,10 @@ fun ConnectionScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(Modifier.height(16.dp))
+
+            NodeInstallCard(viewModel)
+
             Spacer(Modifier.height(16.dp))
 
             DashCard(Modifier.fillMaxWidth()) {
@@ -525,6 +532,130 @@ fun ConnectionScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+/**
+ * Install or update S1Scope Node on the scooter from this phone over ADB.
+ * On a fresh scooter this also sets up ADB access for this phone (keeping
+ * keys already authorized, e.g. OpenDash's). Parked scooter only.
+ */
+@Composable
+private fun NodeInstallCard(viewModel: AppViewModel) {
+    val clipboard = LocalClipboardManager.current
+    LaunchedEffect(Unit) {
+        viewModel.seedNodeHost()
+        viewModel.refreshNodeRelease()
+    }
+    val installed = viewModel.nodeInstalled
+    val latest = viewModel.nodeReleaseInfo
+    val installLabel = when {
+        installed == null -> "Install S1Scope Node"
+        latest != null && latest.versionCode > installed.versionCode -> "Update S1Scope Node"
+        else -> "Reinstall S1Scope Node"
+    }
+
+    SectionCard("S1Scope Node on this scooter", Modifier.fillMaxWidth()) {
+        Text(
+            "No computer needed: this phone downloads S1Scope Node, checks it, and installs it on the scooter over the same Wi-Fi. " +
+                "On a fresh scooter it also authorizes this phone for ADB, keeping any keys already authorized (including OpenDash Companion's). " +
+                "Only with the scooter parked — installing restarts the dash screen briefly.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = viewModel.nodeHostInput,
+            onValueChange = { viewModel.nodeHostInput = it.trim() },
+            label = { Text("Scooter address") },
+            placeholder = { Text("192.168.1.42") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            supportingText = {
+                Text("Same Wi-Fi as the scooter. ADB uses port 5555 on this address.")
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            when {
+                installed != null -> "On the scooter: S1Scope Node ${installed.versionName}"
+                viewModel.nodeStatusChecked -> "On the scooter: S1Scope Node not installed"
+                else -> "On the scooter: not checked yet"
+            } + (latest?.let { " · Latest release: ${it.versionName}" } ?: ""),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        viewModel.nodeProgress?.let { progress ->
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+        }
+        if (viewModel.nodeBusy) {
+            viewModel.nodeStage?.let { stage ->
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stage, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+        viewModel.nodeMessage?.let { message ->
+            Spacer(Modifier.height(8.dp))
+            CalloutBanner(
+                message,
+                if (viewModel.nodeIsError) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.primary,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Button(
+            onClick = { viewModel.installOrUpdateNode() },
+            enabled = !viewModel.nodeBusy,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(installLabel)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = { viewModel.checkNodeOnScooter() },
+                enabled = !viewModel.nodeBusy,
+                modifier = Modifier.weight(1f),
+            ) { Text("Check scooter") }
+            OutlinedButton(
+                onClick = { viewModel.setupNodeAdbAccess() },
+                enabled = !viewModel.nodeBusy,
+                modifier = Modifier.weight(1f),
+            ) { Text("Set up scooter access") }
+        }
+        viewModel.nodeAdbPublicKey?.let { keyLine ->
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "This phone's ADB key — only needed if automatic setup is not supported on this scooter. " +
+                    "Authorize it with a computer (`adb` key injection), then retry:",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                keyLine,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+            )
+            TextButton(onClick = { clipboard.setText(AnnotatedString(keyLine)) }) {
+                Text("Copy ADB key")
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "ADB access uses the scooter's diagnostics service. Accessing the head unit this way is not offered by Ola and may affect warranty. " +
+                "S1Scope Node itself is read-only telemetry.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

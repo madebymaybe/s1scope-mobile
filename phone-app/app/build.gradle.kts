@@ -32,13 +32,27 @@ android {
         applicationId = "com.s1scope.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
     }
 
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    packaging {
+        resources {
+            // Kadb pulls BouncyCastle 1.86 (bcprov/bcutil/bcpkix), whose jars
+            // each carry the same META-INF license files.
+            excludes += setOf(
+                "META-INF/LICENSE.md",
+                "META-INF/NOTICE.md",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE.txt",
+                "META-INF/NOTICE.txt",
+            )
+        }
     }
 
     signingConfigs {
@@ -108,6 +122,10 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     // QR pairing-code scanning (decoded from a camera photo; no camera permission needed).
     implementation("com.google.zxing:core:3.5.3")
+    // Phone-side ADB client for installing/updating S1Scope Node on the
+    // scooter with no PC (the same library OpenDash Companion uses).
+    // Apache-2.0; NOTICE attribution is carried in the app licenses.
+    implementation("com.flyfishxu:kadb:2.1.5")
 
     // In-app OpenStreetMap for the live scooter location (no API key; tiles
     // are fetched from the public OSM tile service and cached on disk).
