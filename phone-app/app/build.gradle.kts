@@ -32,8 +32,8 @@ android {
         applicationId = "com.s1scope.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 7
+        versionName = "0.2.0"
     }
 
     buildFeatures {

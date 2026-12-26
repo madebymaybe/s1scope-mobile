@@ -1766,7 +1766,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         relayPublicKeyInput = resolvedRelayPin
         relayKeyEpoch = resolvedRelayEpoch
         relaySettingsError = null
-        val config = RelaySyncConfig(
+        // copy(): keep the pinned scooter identity (learned from
+        // provisioning) across relay-form saves.
+        val config = relayConfig.copy(
             host = host,
             port = validPort,
             tls = relayTls,
@@ -1927,6 +1929,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     is ApiResult.Success -> when (val provisioned = result.value) {
                         is CompanionProvisionResult.Success -> {
                             relayKeyEpoch = provisioned.epoch
+                            // Nodes that support end-to-end encryption return
+                            // their routing identity here; pin it so batches
+                            // and live frames can be decrypted (and the node
+                            // now knows this app understands envelope v2).
+                            val scooterId = provisioned.scooterIdHex
+                            val scooterKey = provisioned.scooterIdentityPublicKeyHex
+                            if (scooterId != null && scooterKey != null) {
+                                settingsStore.saveScooterIdentity(scooterId, scooterKey)
+                                if (relayConfig.scooterIdHex != scooterId ||
+                                    relayConfig.scooterIdentityPublicKeyHex != scooterKey
+                                ) {
+                                    val updated = relayConfig.copy(
+                                        scooterIdHex = scooterId,
+                                        scooterIdentityPublicKeyHex = scooterKey,
+                                    )
+                                    relayConfig = updated
+                                    settingsStore.saveRelay(updated)
+                                    AppLog.i(
+                                        TAG_RELAY,
+                                        "scooter identity pinned for end-to-end encryption",
+                                    )
+                                }
+                            }
                             if (manual) {
                                 // Like the BLE-secret fetch: persist the LAN
                                 // settings only after the scooter accepted them.

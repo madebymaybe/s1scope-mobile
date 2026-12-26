@@ -30,11 +30,24 @@ data class RelaySyncConfig(
      * those to the bundled key/epoch on load.
      */
     val relayKeyEpoch: Int = 0,
+    /**
+     * The scooter's routing identity, learned from the companion-provisioning
+     * response: 16-byte scooter id (32 hex chars) and its X25519 identity
+     * public key (64 hex chars). Needed to decrypt end-to-end encrypted
+     * batches and live frames. Empty until the phone has provisioned the
+     * scooter at least once from a node that returns them.
+     */
+    val scooterIdHex: String = "",
+    val scooterIdentityPublicKeyHex: String = "",
 ) {
     fun phoneIdBytes(): ByteArray? = PhoneId.fromHex(phoneIdHex)
 
     fun relayPublicKeyBytes(): ByteArray? =
         Hex.decode(relayPublicKeyHex.trim())?.takeIf { it.size == 32 }
+
+    /** Pinned scooter X25519 identity public key, or null when unknown/malformed. */
+    fun scooterIdentityPublicKeyBytes(): ByteArray? =
+        Hex.decode(scooterIdentityPublicKeyHex.trim())?.takeIf { it.size == 32 }
 
     /** True when the relay fallback endpoint itself is usable. */
     fun isConfigured(): Boolean =

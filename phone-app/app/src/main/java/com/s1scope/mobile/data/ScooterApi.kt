@@ -107,8 +107,16 @@ object BleSecretResponse {
  * API key never is.
  */
 sealed interface CompanionProvisionResult {
-    /** 200: the scooter applied the keys at [epoch]. */
-    data class Success(val epoch: Int) : CompanionProvisionResult
+    /**
+     * 200: the scooter applied the keys at [epoch]. Nodes that support
+     * end-to-end encryption also return their routing identity
+     * ([scooterIdHex], [scooterIdentityPublicKeyHex]); older nodes omit them.
+     */
+    data class Success(
+        val epoch: Int,
+        val scooterIdHex: String? = null,
+        val scooterIdentityPublicKeyHex: String? = null,
+    ) : CompanionProvisionResult
 
     /** 409: the scooter already holds a newer relay-key epoch. */
     data object RollbackRejected : CompanionProvisionResult
@@ -149,17 +157,26 @@ object CompanionProvisionResponse {
             return CompanionProvisionResult.InvalidRequest(detail)
         }
         if (status != 200) return CompanionProvisionResult.HttpError(status)
-        val epoch = try {
-            val json = JSONObject(body)
-            if (json.has("relay_key_epoch")) json.optInt("relay_key_epoch", -1) else -1
+        val json = try {
+            JSONObject(body)
         } catch (_: JSONException) {
-            -1
+            return CompanionProvisionResult.InvalidResponse
         }
-        return if (epoch >= 0) {
-            CompanionProvisionResult.Success(epoch)
-        } else {
-            CompanionProvisionResult.InvalidResponse
-        }
+        val epoch = if (json.has("relay_key_epoch")) json.optInt("relay_key_epoch", -1) else -1
+        if (epoch < 0) return CompanionProvisionResult.InvalidResponse
+        return CompanionProvisionResult.Success(
+            epoch = epoch,
+            scooterIdHex = hexOrNull(json.optString("scooter_id_hex"), 32),
+            scooterIdentityPublicKeyHex = hexOrNull(
+                json.optString("scooter_identity_public_key_hex"), 64,
+            ),
+        )
+    }
+
+    private fun hexOrNull(raw: String?, expectedLength: Int): String? {
+        val value = raw?.trim()?.lowercase() ?: return null
+        if (value.length != expectedLength) return null
+        return value.takeIf { it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
     }
 }
 
@@ -402,6 +419,9 @@ class ScooterApi(
             .put("relay_tls", relayTls)
             .put("sync_enabled", syncEnabled)
             .put("local_sync_enabled", localSyncEnabled)
+            // This app understands BatchEnvelope v2 (encrypted batches) and
+            // encrypted live frames; the node switches to them once told.
+            .put("envelope_v2", true)
             .toString()
         return when (
             val response = execute(

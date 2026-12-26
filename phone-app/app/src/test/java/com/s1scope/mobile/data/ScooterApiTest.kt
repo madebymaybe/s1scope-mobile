@@ -191,6 +191,31 @@ class ScooterApiTest {
         assertEquals(true, sent.getBoolean("relay_tls"))
         assertEquals(true, sent.getBoolean("sync_enabled"))
         assertEquals(true, sent.getBoolean("local_sync_enabled"))
+        assertEquals(true, sent.getBoolean("envelope_v2"))
+    }
+
+    @Test
+    fun `companionProvisionResponse maps the scooter routing identity when present`() {
+        val id = "01".repeat(16)
+        val key = "02".repeat(32)
+        val mapped = CompanionProvisionResponse.map(
+            200,
+            """{"ok":true,"relay_key_epoch":1,"scooter_id_hex":"$id","scooter_identity_public_key_hex":"$key"}""",
+        )
+        assertEquals(CompanionProvisionResult.Success(1, id, key), mapped)
+
+        // An older node omits the fields; malformed values are ignored.
+        assertEquals(
+            CompanionProvisionResult.Success(1, null, null),
+            CompanionProvisionResponse.map(200, """{"ok":true,"relay_key_epoch":1}"""),
+        )
+        assertEquals(
+            CompanionProvisionResult.Success(1, null, null),
+            CompanionProvisionResponse.map(
+                200,
+                """{"ok":true,"relay_key_epoch":1,"scooter_id_hex":"zz","scooter_identity_public_key_hex":"00"}""",
+            ),
+        )
     }
 
     @Test

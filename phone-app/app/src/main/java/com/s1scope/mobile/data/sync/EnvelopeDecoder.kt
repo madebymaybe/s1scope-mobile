@@ -1,11 +1,13 @@
 package com.s1scope.mobile.data.sync
 
+import com.olaha.protocol.BatchEnvelope
 import com.olaha.protocol.DevEnvelope
 import com.olaha.protocol.FieldValue
 import com.olaha.protocol.RecordCodec
 import com.olaha.protocol.RecordFormatException
 import com.olaha.protocol.RecordPayload
 import com.olaha.protocol.SampleFieldId
+import com.olaha.protocol.SodiumCrypto
 import com.olaha.protocol.TelemetryRecord
 import com.olaha.sync.v1.EncryptedBatch
 import com.s1scope.mobile.data.RideTrail
@@ -13,18 +15,74 @@ import com.s1scope.mobile.data.RideTrail
 /**
  * Turns one relay batch into storable records.
  *
- * Only the development plaintext envelope exists today, so this decodes
- * [DevEnvelope] and rejects any other envelope version. It never pretends the
- * result is authenticated: the relay is routing-only and the end-to-end
- * envelope is pending the security review.
+ * Two envelope versions are accepted:
+ *
+ * - [BatchEnvelope.VERSION] (v2): end-to-end authenticated encryption
+ *   ([BatchEnvelope]) under the scooter/phone identity keys. The outer
+ *   routing metadata is authenticated as AEAD associated data, so the relay
+ *   cannot alter it, and the relay never sees the plaintext.
+ * - [DevEnvelope.VERSION]: the legacy plaintext development envelope, still
+ *   accepted while a not-yet-updated node has not switched to v2. It is NOT
+ *   confidential and NOT authentic; when no v2 batches are expected this is
+ *   only a transition path.
+ *
+ * Anything else is rejected. A v2 batch without the identity keys (phone key
+ * or the pinned scooter identity public key) fails closed rather than being
+ * stored unverified.
  */
 object EnvelopeDecoder {
+    private val crypto: SodiumCrypto by lazy { SodiumCrypto() }
 
-    fun decode(batch: EncryptedBatch): List<SyncedRecord> {
-        if (batch.envelopeVersion != DevEnvelope.VERSION) {
-            throw RecordFormatException("unsupported envelope version ${batch.envelopeVersion}")
+    fun decode(
+        batch: EncryptedBatch,
+        phoneIdentityPrivateKey: ByteArray? = null,
+        scooterIdentityPublicKey: ByteArray? = null,
+    ): List<SyncedRecord> {
+        val plaintext = when (batch.envelopeVersion) {
+            DevEnvelope.VERSION -> batch.ciphertext.toByteArray()
+            BatchEnvelope.VERSION -> decryptV2(batch, phoneIdentityPrivateKey, scooterIdentityPublicKey)
+            else -> throw RecordFormatException("unsupported envelope version ${batch.envelopeVersion}")
         }
-        return DevEnvelope.decode(batch.ciphertext.toByteArray()).map(::toSyncedRecord)
+        return DevEnvelope.decode(plaintext).map(::toSyncedRecord)
+    }
+
+    private fun decryptV2(
+        batch: EncryptedBatch,
+        phoneIdentityPrivateKey: ByteArray?,
+        scooterIdentityPublicKey: ByteArray?,
+    ): ByteArray {
+        val phoneKey = phoneIdentityPrivateKey
+            ?: throw RecordFormatException("encrypted batch but the phone identity key is unavailable")
+        val scooterKey = scooterIdentityPublicKey
+            ?: throw RecordFormatException(
+                "encrypted batch but the scooter identity key is not pinned yet",
+            )
+        return try {
+            val header = BatchEnvelope.Header(
+                envelopeVersion = batch.envelopeVersion,
+                scooterId = batch.scooterId.toByteArray(),
+                phoneId = batch.phoneId.toByteArray(),
+                batchId = batch.batchId.toByteArray(),
+                firstSequence = batch.firstSequence,
+                lastSequence = batch.lastSequence,
+                kind = batch.kindValue,
+            )
+            BatchEnvelope.decrypt(
+                crypto = crypto,
+                header = header,
+                phoneIdentityPrivateKey = phoneKey,
+                scooterIdentityPublicKey = scooterKey,
+                envelopeBytes = batch.ciphertext.toByteArray(),
+            )
+        } catch (error: RecordFormatException) {
+            throw error
+        } catch (error: Exception) {
+            // Authentication failure or a malformed envelope/header: never
+            // include key or ciphertext material in the message.
+            throw RecordFormatException(
+                "batch envelope authentication failed (${error.javaClass.simpleName})",
+            )
+        }
     }
 
     fun toSyncedRecord(record: TelemetryRecord): SyncedRecord {

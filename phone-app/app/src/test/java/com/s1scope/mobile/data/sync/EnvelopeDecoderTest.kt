@@ -1,7 +1,9 @@
 package com.s1scope.mobile.data.sync
 
 import com.google.protobuf.ByteString
+import com.olaha.protocol.BatchEnvelope
 import com.olaha.protocol.DevEnvelope
+import com.olaha.protocol.RelayAuth
 import com.olaha.protocol.FieldValue
 import com.olaha.protocol.RecordCodec
 import com.olaha.protocol.RecordFormatException
@@ -19,6 +21,17 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class EnvelopeDecoderTest {
+
+    private val crypto = com.olaha.protocol.SodiumCrypto()
+
+    private inline fun <reified T : Throwable> expectThrows(block: () -> Unit) {
+        try {
+            block()
+            fail("expected ${T::class.java.simpleName}")
+        } catch (error: Throwable) {
+            if (error !is T) throw error
+        }
+    }
 
     private val scooter = ScooterId(ByteArray(ScooterId.LENGTH) { (it + 1).toByte() })
 
@@ -307,6 +320,82 @@ class EnvelopeDecoderTest {
             fail("expected RecordFormatException")
         } catch (expected: RecordFormatException) {
             // expected
+        }
+    }
+
+    private fun sealedBatch(
+        records: List<TelemetryRecord>,
+        phone: RelayAuth.KeyPair,
+        scooter: RelayAuth.KeyPair,
+        batchId: ByteArray = ByteArray(16) { 9 },
+        kind: com.olaha.sync.v1.BatchKind = com.olaha.sync.v1.BatchKind.BATCH_KIND_TELEMETRY,
+    ): EncryptedBatch {
+        val phoneId = ByteArray(16) { 3 }
+        val kindNumber = if (kind == com.olaha.sync.v1.BatchKind.BATCH_KIND_GAP) {
+            com.olaha.sync.v1.BatchKind.BATCH_KIND_GAP_VALUE
+        } else {
+            com.olaha.sync.v1.BatchKind.BATCH_KIND_TELEMETRY_VALUE
+        }
+        val header = BatchEnvelope.Header(
+            envelopeVersion = BatchEnvelope.VERSION,
+            scooterId = this.scooter.bytes,
+            phoneId = phoneId,
+            batchId = batchId,
+            firstSequence = records.minOf { it.sequence },
+            lastSequence = records.maxOf { it.sequence },
+            kind = kindNumber,
+        )
+        val sealed = BatchEnvelope.encrypt(
+            crypto = crypto,
+            header = header,
+            scooterIdentityPrivateKey = scooter.privateKey,
+            phoneIdentityPublicKey = phone.publicKey,
+            plaintext = DevEnvelope.encode(records),
+        )
+        return EncryptedBatch.newBuilder()
+            .setBatchId(ByteString.copyFrom(batchId))
+            .setScooterId(ByteString.copyFrom(this.scooter.bytes))
+            .setPhoneId(ByteString.copyFrom(phoneId))
+            .setFirstSequence(header.firstSequence)
+            .setLastSequence(header.lastSequence)
+            .setCiphertext(ByteString.copyFrom(sealed.toBytes()))
+            .setEnvelopeVersion(BatchEnvelope.VERSION)
+            .setKind(kind)
+            .build()
+    }
+
+    @Test
+    fun `v2 encrypted batch decrypts with the identity keys`() {
+        val phone = RelayAuth.generateKeyPair()
+        val scooter = RelayAuth.generateKeyPair()
+        val sealed = sealedBatch(listOf(sample(14)), phone, scooter)
+
+        val decoded = EnvelopeDecoder.decode(sealed, phone.privateKey, scooter.publicKey)
+
+        assertEquals(1, decoded.size)
+        assertEquals(14L, decoded[0].sequence)
+        assertEquals(21.5, decoded[0].speedKmh!!, 0.0)
+    }
+
+    @Test
+    fun `v2 encrypted batch fails closed when keys are missing or metadata is altered`() {
+        val phone = RelayAuth.generateKeyPair()
+        val scooter = RelayAuth.generateKeyPair()
+        val sealed = sealedBatch(listOf(sample(14)), phone, scooter)
+
+        // No pinned scooter identity key yet: do not store unverified data.
+        expectThrows<RecordFormatException> {
+            EnvelopeDecoder.decode(sealed, phone.privateKey, null)
+        }
+        // The relay cannot relabel the outer routing metadata.
+        val altered = sealed.toBuilder().setLastSequence(99).build()
+        expectThrows<RecordFormatException> {
+            EnvelopeDecoder.decode(altered, phone.privateKey, scooter.publicKey)
+        }
+        // Nor can it swap the recipient.
+        val wrongPhone = RelayAuth.generateKeyPair()
+        expectThrows<RecordFormatException> {
+            EnvelopeDecoder.decode(sealed, wrongPhone.privateKey, scooter.publicKey)
         }
     }
 }

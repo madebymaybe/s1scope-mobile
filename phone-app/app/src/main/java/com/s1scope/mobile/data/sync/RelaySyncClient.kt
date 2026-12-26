@@ -1,7 +1,9 @@
 package com.s1scope.mobile.data.sync
 
 import com.google.protobuf.ByteString
+import com.olaha.protocol.LiveTelemetryEnvelope
 import com.olaha.protocol.RelayAuth
+import com.olaha.protocol.SodiumCrypto
 import com.olaha.sync.v1.DeliveryGap
 import com.olaha.sync.v1.EncryptedBatch
 import com.olaha.sync.v1.LiveTelemetryFrame
@@ -124,6 +126,8 @@ class RelaySyncClient(
     /** Persistent phone identity; null preserves the legacy dev handshake. */
     private val identity: RelayAuth.KeyPair? = null,
 ) {
+    private val crypto: SodiumCrypto by lazy { SodiumCrypto() }
+
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
 
@@ -806,8 +810,13 @@ class RelaySyncClient(
         acked: MutableMap<String, Long>,
         deliveredCeiling: MutableMap<String, Long>,
     ) {
+        val cfg = config()
         val records = try {
-            EnvelopeDecoder.decode(batch)
+            EnvelopeDecoder.decode(
+                batch = batch,
+                phoneIdentityPrivateKey = identity?.privateKey,
+                scooterIdentityPublicKey = cfg.scooterIdentityPublicKeyBytes(),
+            )
         } catch (error: Exception) {
             // Never acknowledge something we could not store. The endpoint keeps
             // the ciphertext and may redeliver it.
@@ -919,17 +928,27 @@ class RelaySyncClient(
             update { it.copy(liveScooterMismatches = it.liveScooterMismatches + 1) }
             return
         }
-        if (frame.payloadVersion != LIVE_PAYLOAD_VERSION) {
-            AppLog.w(
-                TAG,
-                "live telemetry ignored: unsupported payload_version=" +
-                    "${frame.payloadVersion} scooter=${scooterIdHex.take(8)}…",
-            )
-            update { it.copy(liveUnsupportedVersion = it.liveUnsupportedVersion + 1) }
-            return
-        }
         val receivedAtMillis = clock()
-        val json = frame.payload.toStringUtf8()
+        val json = when (frame.payloadVersion) {
+            LIVE_PAYLOAD_VERSION -> frame.payload.toStringUtf8()
+            LiveTelemetryEnvelope.PAYLOAD_VERSION -> {
+                val decrypted = decryptLivePayload(frame, scooterIdHex)
+                if (decrypted == null) {
+                    update { it.copy(decodeErrors = it.decodeErrors + 1) }
+                    return
+                }
+                decrypted
+            }
+            else -> {
+                AppLog.w(
+                    TAG,
+                    "live telemetry ignored: unsupported payload_version=" +
+                        "${frame.payloadVersion} scooter=${scooterIdHex.take(8)}…",
+                )
+                update { it.copy(liveUnsupportedVersion = it.liveUnsupportedVersion + 1) }
+                return
+            }
+        }
         val parsed = try {
             StateParser.parseDetailed(json)
         } catch (error: Exception) {
@@ -994,6 +1013,51 @@ class RelaySyncClient(
                 "transport=${candidate.transportKind?.label ?: "unknown"} " +
                 "fields=${parsed.presentFieldCount}",
         )
+    }
+
+    /**
+     * Decrypts a v2 live frame ([LiveTelemetryEnvelope]) with the phone
+     * identity key and the pinned scooter identity public key. Returns the
+     * UTF-8 JSON, or null (after a payload-free log line) when the keys are
+     * missing or authentication fails — the caller drops the frame as a
+     * decode error and never displays unauthenticated state.
+     */
+    private fun decryptLivePayload(frame: LiveTelemetryFrame, scooterIdHex: String): String? {
+        val cfg = config()
+        val phoneKey = identity?.privateKey
+        val scooterKey = cfg.scooterIdentityPublicKeyBytes()
+        if (phoneKey == null || scooterKey == null) {
+            AppLog.w(
+                TAG,
+                "live telemetry ignored: encrypted frame but identity keys are missing " +
+                    "scooter=${scooterIdHex.take(8)}…",
+            )
+            return null
+        }
+        return try {
+            val header = LiveTelemetryEnvelope.Header(
+                payloadVersion = frame.payloadVersion,
+                scooterId = frame.scooterId.toByteArray(),
+                phoneId = frame.phoneId.toByteArray(),
+                sentAtUnixMs = frame.sentAtUnixMs,
+                latestSequence = frame.latestSequence,
+            )
+            val shared = crypto.x25519(phoneKey, scooterKey)
+            val key = LiveTelemetryEnvelope.key(
+                crypto, shared, header.scooterId, header.phoneId,
+            )
+            String(
+                LiveTelemetryEnvelope.decrypt(crypto, header, key, frame.payload.toByteArray()),
+                Charsets.UTF_8,
+            )
+        } catch (error: Exception) {
+            AppLog.w(
+                TAG,
+                "live telemetry ignored: decryption failed " +
+                    "scooter=${scooterIdHex.take(8)}… ${error.javaClass.simpleName}",
+            )
+            null
+        }
     }
 
     /**

@@ -29,8 +29,11 @@ This is one of three repositories split out of the earlier combined checkout:
   well as rides synced from the relay.
 - `relay/` - the optional standalone S1Scope Relay (Kotlin/JVM gRPC). It routes and
   temporarily queues batches between a scooter and its paired phones. It has no
-  accounts. Relay streams use TLS and authenticated device identities;
-  payload-level end-to-end encryption is not implemented yet.
+  accounts. Relay streams use TLS and authenticated device identities; queued
+  batches and addressed live frames are end-to-end encrypted by the scooter and
+  phone (`BatchEnvelope` / `LiveTelemetryEnvelope` v2), so the relay stores and
+  forwards ciphertext only. End-to-end acknowledgements and verified deletion
+  are not implemented yet.
 
 Each subproject keeps its own README, Gradle wrapper, and `.gitignore`:
 [`phone-app/README.md`](phone-app/README.md) and

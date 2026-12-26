@@ -1,6 +1,9 @@
 package com.s1scope.mobile.data.sync
 
 import com.google.protobuf.ByteString
+import com.olaha.protocol.LiveTelemetryEnvelope
+import com.olaha.protocol.RelayAuth
+import com.olaha.protocol.SodiumCrypto
 import com.olaha.sync.v1.LiveTelemetryFrame
 import com.olaha.sync.v1.PhoneDelivery
 import com.olaha.sync.v1.PhoneFrame
@@ -82,7 +85,7 @@ class RelayLiveTelemetryTest {
         val (client, connection) = runLiveSession(
             store,
             listOf(
-                liveFrame(sentAtMillis = NOW_MILLIS, payloadVersion = 2),
+                liveFrame(sentAtMillis = NOW_MILLIS, payloadVersion = 3),
                 liveFrame(sentAtMillis = NOW_MILLIS, payloadVersion = 0),
             ),
         )
@@ -225,6 +228,72 @@ class RelayLiveTelemetryTest {
         Unit
     }
 
+    @Test(timeout = 15_000)
+    fun `encrypted v2 live frame decrypts and publishes`() = runBlocking {
+        val crypto = SodiumCrypto()
+        val phoneKeys = RelayAuth.generateKeyPair()
+        val scooterKeys = RelayAuth.generateKeyPair()
+        val phoneId = PhoneId.fromHex(phoneIdHex)!!
+        val sentAt = NOW_MILLIS - 1_000
+        val json = stateJson(null)
+        val header = LiveTelemetryEnvelope.Header(
+            payloadVersion = LiveTelemetryEnvelope.PAYLOAD_VERSION,
+            scooterId = scooterBytes,
+            phoneId = phoneId,
+            sentAtUnixMs = sentAt,
+            latestSequence = 42,
+        )
+        val shared = crypto.x25519(scooterKeys.privateKey, phoneKeys.publicKey)
+        val key = LiveTelemetryEnvelope.key(crypto, shared, scooterBytes, phoneId)
+        val payload = LiveTelemetryEnvelope.encrypt(
+            crypto, header, key, json.toByteArray(Charsets.UTF_8),
+        )
+        val delivery = PhoneDelivery.newBuilder()
+            .setLiveTelemetry(
+                LiveTelemetryFrame.newBuilder()
+                    .setScooterId(ByteString.copyFrom(scooterBytes))
+                    .setPhoneId(ByteString.copyFrom(phoneId))
+                    .setSentAtUnixMs(sentAt)
+                    .setLatestSequence(42)
+                    .setPayload(ByteString.copyFrom(payload))
+                    .setPayloadVersion(LiveTelemetryEnvelope.PAYLOAD_VERSION)
+                    .build()
+            )
+            .build()
+
+        val store = InMemorySyncStore()
+        val (client, connection) = runLiveSession(
+            store,
+            listOf(delivery),
+            identity = phoneKeys,
+            scooterIdentityPublicKeyHex = Hex.encode(scooterKeys.publicKey),
+        )
+
+        val sample = client.latestLiveState.value
+        assertEquals(scooterIdHex, sample?.scooterIdHex)
+        assertEquals(sentAt, sample?.sentAtMillis)
+        assertEquals(42.0, sample!!.state.speedKmh!!, 0.0)
+        assertEquals(88.0, sample.state.batteryPercent!!, 0.0)
+        assertEquals(1L, client.status.value.liveFramesReceived)
+        assertNoStoreNoAck(store, client, connection)
+        Unit
+    }
+
+    @Test(timeout = 15_000)
+    fun `encrypted v2 live frame without pinned keys is dropped as a decode error`() = runBlocking {
+        val store = InMemorySyncStore()
+        val (client, connection) = runLiveSession(
+            store,
+            listOf(liveFrame(sentAtMillis = NOW_MILLIS, payloadVersion = 2)),
+        )
+
+        assertNull(client.latestLiveState.value)
+        assertEquals(1L, client.status.value.decodeErrors)
+        assertEquals(0L, client.status.value.liveFramesReceived)
+        assertNoStoreNoAck(store, client, connection)
+        Unit
+    }
+
     // --- harness ------------------------------------------------------------
 
     private val relayEndpoint = SyncEndpoint(
@@ -238,14 +307,23 @@ class RelayLiveTelemetryTest {
         store: InMemorySyncStore,
         deliveries: List<PhoneDelivery>,
         endpoint: SyncEndpoint? = relayEndpoint,
+        identity: RelayAuth.KeyPair? = null,
+        scooterIdentityPublicKeyHex: String = "",
     ): Pair<RelaySyncClient, FakeLiveConnection> {
         val connection = FakeLiveConnection(deliveries)
         val client = RelaySyncClient(
             store = store,
             config = {
-                RelaySyncConfig(host = "in-process", port = 1, enabled = true, phoneIdHex = phoneIdHex)
+                RelaySyncConfig(
+                    host = "in-process",
+                    port = 1,
+                    enabled = true,
+                    phoneIdHex = phoneIdHex,
+                    scooterIdentityPublicKeyHex = scooterIdentityPublicKeyHex,
+                )
             },
             clock = { nowMillis },
+            identity = identity,
         )
         client.runSession(connection, endpoint)
         return client to connection

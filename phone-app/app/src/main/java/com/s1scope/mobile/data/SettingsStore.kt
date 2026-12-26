@@ -215,6 +215,8 @@ class SettingsStore(context: Context) {
             preferLocalSync = prefs.getBoolean(KEY_PREFER_LOCAL_SYNC, true),
             relayPublicKeyHex = effectivePin,
             relayKeyEpoch = effectiveEpoch,
+            scooterIdHex = prefs.getString(KEY_SCOOTER_ID_HEX, "") ?: "",
+            scooterIdentityPublicKeyHex = prefs.getString(KEY_SCOOTER_IDENTITY_PUBLIC_KEY, "") ?: "",
         )
     }
 
@@ -240,6 +242,26 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_PREFER_LOCAL_SYNC, config.preferLocalSync)
             .putString(KEY_RELAY_PUBLIC_KEY, config.relayPublicKeyHex.trim().lowercase())
             .putInt(KEY_RELAY_KEY_EPOCH, config.relayKeyEpoch.coerceAtLeast(0))
+            .putString(KEY_SCOOTER_ID_HEX, config.scooterIdHex.trim().lowercase())
+            .putString(
+                KEY_SCOOTER_IDENTITY_PUBLIC_KEY,
+                config.scooterIdentityPublicKeyHex.trim().lowercase(),
+            )
+            .apply()
+    }
+
+    /**
+     * Persists the scooter's routing identity learned from provisioning,
+     * leaving the rest of the relay config untouched. No-op when either
+     * value is missing/malformed (an older node does not return them).
+     */
+    fun saveScooterIdentity(scooterIdHex: String, publicKeyHex: String) {
+        val id = scooterIdHex.trim().lowercase()
+        val key = publicKeyHex.trim().lowercase()
+        if (Hex.decode(id)?.size != 16 || Hex.decode(key)?.size != 32) return
+        prefs.edit()
+            .putString(KEY_SCOOTER_ID_HEX, id)
+            .putString(KEY_SCOOTER_IDENTITY_PUBLIC_KEY, key)
             .apply()
     }
 
@@ -252,10 +274,23 @@ class SettingsStore(context: Context) {
     fun relayIdentity(): RelayAuth.KeyPair = synchronized(RELAY_IDENTITY_LOCK) {
         val stored = prefs.getString(KEY_RELAY_IDENTITY_PRIVATE_KEY, null)
         if (stored != null) {
-            val privateKey = Hex.decode(stored)
-                ?: throw IllegalStateException("Stored relay identity is corrupt")
+            val privateKey = if (KeystoreIdentityCipher.isWrapped(stored)) {
+                try {
+                    KeystoreIdentityCipher.unwrap(stored)
+                } catch (error: Exception) {
+                    throw IllegalStateException("Stored relay identity cannot be unwrapped", error)
+                }
+            } else {
+                // Legacy plain-hex storage (pre-Keystore update): read once
+                // and migrate to the wrapped form below.
+                Hex.decode(stored)
+                    ?: throw IllegalStateException("Stored relay identity is corrupt")
+            }
             if (privateKey.size != RelayAuth.KEY_BYTES) {
                 throw IllegalStateException("Stored relay identity has an invalid size")
+            }
+            if (!KeystoreIdentityCipher.isWrapped(stored)) {
+                wrapAndPersistIdentity(privateKey)
             }
             return@synchronized RelayAuth.KeyPair(
                 privateKey,
@@ -263,12 +298,18 @@ class SettingsStore(context: Context) {
             )
         }
         val created = RelayAuth.generateKeyPair()
+        wrapAndPersistIdentity(created.privateKey)
+        created
+    }
+
+    /** Stores the identity private key wrapped by the Keystore (commit = durable). */
+    private fun wrapAndPersistIdentity(privateKey: ByteArray) {
+        val wrapped = KeystoreIdentityCipher.wrap(privateKey)
         check(
             prefs.edit()
-                .putString(KEY_RELAY_IDENTITY_PRIVATE_KEY, Hex.encode(created.privateKey))
+                .putString(KEY_RELAY_IDENTITY_PRIVATE_KEY, wrapped)
                 .commit(),
         ) { "Could not persist relay identity" }
-        created
     }
 
     private fun ensurePhoneId(): String {
@@ -293,6 +334,8 @@ class SettingsStore(context: Context) {
         const val KEY_RELAY_PUBLIC_KEY = "relay_public_key_hex"
         const val KEY_RELAY_KEY_EPOCH = "relay_key_epoch"
         const val KEY_RELAY_IDENTITY_PRIVATE_KEY = "relay_identity_private_key_hex"
+        const val KEY_SCOOTER_ID_HEX = "scooter_id_hex"
+        const val KEY_SCOOTER_IDENTITY_PUBLIC_KEY = "scooter_identity_public_key_hex"
         const val KEY_PHONE_ID = "phone_id"
         const val KEY_RECORDING_ENABLED = "recording_enabled"
         const val KEY_PACK_CAPACITY_WH = "pack_capacity_wh"

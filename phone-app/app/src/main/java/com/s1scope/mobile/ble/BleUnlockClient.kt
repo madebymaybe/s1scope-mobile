@@ -20,6 +20,7 @@ import com.s1scope.mobile.data.ble.BleUnlockProtocol
 import com.s1scope.mobile.log.AppLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -99,6 +100,14 @@ class BleUnlockClient(context: Context) {
      * final progress (also emitted on [state]). Returns a
      * [BleUnlockProgress.Failed] immediately, without touching an in-flight
      * attempt, if one is already running.
+     *
+     * Transport-level failures (scan miss, connect/discover timeout, dropped
+     * link, MTU/write trouble) are retried up to [MAX_ATTEMPTS] times with a
+     * short backoff; later attempts scan unfiltered and match the GATT
+     * service UUID manually because some phone stacks return nothing for
+     * filtered scans. Scooter-side rejections (auth failure, interlock deny,
+     * rate limit, malformed, failed/unconfirmed actuation) are final and
+     * never retried — retrying a rejected proof would only feed the lockout.
      */
     suspend fun unlock(secretInput: ByteArray, locking: Boolean = false): BleUnlockProgress {
         synchronized(this) {
@@ -110,10 +119,6 @@ class BleUnlockClient(context: Context) {
         // Work on a copy so the caller's array is untouched; wiped in finally.
         val secret = secretInput.copyOf()
         val action = if (locking) "lock" else "unlock"
-        var scanner: BluetoothLeScanner? = null
-        var scanCallback: ScanCallback? = null
-        var gatt: BluetoothGatt? = null
-        var ops: GattOps? = null
         try {
             if (secret.size != BleUnlockAuth.SECRET_BYTES) {
                 return failed("Save a valid BLE secret first (64 hex characters).")
@@ -134,23 +139,80 @@ class BleUnlockClient(context: Context) {
                 return failed("Turn Bluetooth on, then try again.")
             }
 
-            scanner = try {
+            val scanner = try {
                 adapter.bluetoothLeScanner
             } catch (error: SecurityException) {
                 return failed(PERMISSION_MESSAGE)
             } ?: return failed("Bluetooth LE scanning is not available on this phone.")
 
+            var lastFailure: BleUnlockProgress.Failed? = null
+            for (attempt in 1..MAX_ATTEMPTS) {
+                if (attempt > 1) {
+                    _state.value = BleUnlockProgress.Scanning
+                    AppLog.i(TAG, "BLE unlock: retrying (attempt $attempt of $MAX_ATTEMPTS)")
+                    delay(RETRY_BACKOFF_MS * (attempt - 1))
+                }
+                val outcome = attemptOnce(
+                    secret = secret,
+                    scanner = scanner,
+                    locking = locking,
+                    action = action,
+                    unfilteredScan = attempt > 1,
+                )
+                if (!outcome.retryable) return outcome.progress
+                lastFailure = outcome.progress as? BleUnlockProgress.Failed
+            }
+            return lastFailure ?: failed("BLE unlock failed. See the app log for details.")
+        } catch (error: CancellationException) {
+            _state.value = BleUnlockProgress.Idle
+            throw error
+        } catch (error: Exception) {
+            AppLog.w(TAG, "BLE unlock: unexpected failure: ${error.message}")
+            return failed("BLE unlock failed unexpectedly. See the app log for details.")
+        } finally {
+            secret.fill(0)
+            synchronized(this) { running = false }
+        }
+    }
+
+    /** One scan -> connect -> authenticate pass; [retryable] marks transport blips. */
+    private class AttemptOutcome(
+        val progress: BleUnlockProgress,
+        val retryable: Boolean,
+    )
+
+    private suspend fun attemptOnce(
+        secret: ByteArray,
+        scanner: BluetoothLeScanner,
+        locking: Boolean,
+        action: String,
+        unfilteredScan: Boolean,
+    ): AttemptOutcome {
+        var scanCallback: ScanCallback? = null
+        var gatt: BluetoothGatt? = null
+        var ops: GattOps? = null
+        try {
             // --- Scan for the scooter's GATT service -------------------------
             _state.value = BleUnlockProgress.Scanning
-            AppLog.i(TAG, "BLE unlock: scanning for scooter")
+            AppLog.i(
+                TAG,
+                "BLE unlock: scanning for scooter (" +
+                    (if (unfilteredScan) "unfiltered fallback" else "service filter") + ")",
+            )
             val callbackHolder = ScanLatch()
+            val matchesService: (ScanResult) -> Boolean = { result ->
+                !unfilteredScan ||
+                    result.scanRecord?.serviceUuids?.any {
+                        it.uuid == BleUnlockProtocol.GATT_SERVICE_UUID
+                    } == true
+            }
             val callback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
-                    callbackHolder.onFound(result.device)
+                    if (matchesService(result)) callbackHolder.onFound(result.device)
                 }
 
                 override fun onBatchScanResults(results: MutableList<ScanResult>) {
-                    results.firstOrNull()?.let { callbackHolder.onFound(it.device) }
+                    results.firstOrNull(matchesService)?.let { callbackHolder.onFound(it.device) }
                 }
 
                 override fun onScanFailed(errorCode: Int) {
@@ -159,32 +221,44 @@ class BleUnlockClient(context: Context) {
             }
             scanCallback = callback
             try {
-                val filters = listOf(
-                    ScanFilter.Builder()
-                        .setServiceUuid(ParcelUuid(BleUnlockProtocol.GATT_SERVICE_UUID))
-                        .build(),
-                )
+                val filters = if (unfilteredScan) {
+                    emptyList()
+                } else {
+                    listOf(
+                        ScanFilter.Builder()
+                            .setServiceUuid(ParcelUuid(BleUnlockProtocol.GATT_SERVICE_UUID))
+                            .build(),
+                    )
+                }
                 val settings = ScanSettings.Builder()
                     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                     .build()
                 scanner.startScan(filters, settings, callback)
             } catch (error: SecurityException) {
-                return failed(PERMISSION_MESSAGE)
+                return AttemptOutcome(failed(PERMISSION_MESSAGE), retryable = false)
             } catch (error: Exception) {
                 AppLog.w(TAG, "BLE unlock: scan could not start: ${error.message}")
-                return failed("Bluetooth scan could not start on this phone.")
+                return AttemptOutcome(
+                    failed("Bluetooth scan could not start on this phone."),
+                    retryable = true,
+                )
             }
 
             val device = withTimeoutOrNull(SCAN_TIMEOUT_MS) { callbackHolder.await() }
             if (device == null) {
-                return failed(
-                    if (callbackHolder.errorCode != null) {
-                        "Bluetooth scan failed (error ${callbackHolder.errorCode})."
-                    } else {
-                        "Scooter not found over BLE. Make sure Bluetooth is on, the phone is " +
-                            "near the scooter, and the scooter's BLE connection-unlock toggle " +
-                            "and secret are on/set (an off toggle looks exactly like this)."
-                    },
+                stopScanQuietly(scanner, callback)
+                scanCallback = null
+                return AttemptOutcome(
+                    failed(
+                        if (callbackHolder.errorCode != null) {
+                            "Bluetooth scan failed (error ${callbackHolder.errorCode})."
+                        } else {
+                            "Scooter not found over BLE. Make sure Bluetooth is on, the phone is " +
+                                "near the scooter, and the scooter's BLE connection-unlock toggle " +
+                                "and secret are on/set (an off toggle looks exactly like this)."
+                        },
+                    ),
+                    retryable = true,
                 )
             }
             // Stop scanning as soon as we connect to the found device.
@@ -196,7 +270,7 @@ class BleUnlockClient(context: Context) {
             AppLog.i(TAG, "BLE unlock: connecting")
             val session = GattOps()
             ops = session
-            gatt = try {
+            val link = try {
                 device.connectGatt(
                     appContext,
                     false,
@@ -204,45 +278,66 @@ class BleUnlockClient(context: Context) {
                     BluetoothDevice.TRANSPORT_LE,
                 )
             } catch (error: SecurityException) {
-                return failed(PERMISSION_MESSAGE)
+                return AttemptOutcome(failed(PERMISSION_MESSAGE), retryable = false)
             } catch (error: Exception) {
                 AppLog.w(TAG, "BLE unlock: connectGatt failed: ${error.message}")
-                return failed("Could not start the Bluetooth connection to the scooter.")
-            } ?: return failed("Could not start the Bluetooth connection to the scooter.")
+                return AttemptOutcome(
+                    failed("Could not start the Bluetooth connection to the scooter."),
+                    retryable = true,
+                )
+            } ?: return AttemptOutcome(
+                failed("Could not start the Bluetooth connection to the scooter."),
+                retryable = true,
+            )
+            gatt = link
 
             val connected = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { session.awaitConnected() }
             if (connected != true) {
-                return failed(
-                    when {
-                        session.disconnected -> "The Bluetooth connection to the scooter was lost."
-                        else -> "Timed out connecting to the scooter over BLE. Move closer " +
-                            "and try again."
-                    },
+                return AttemptOutcome(
+                    failed(
+                        when {
+                            session.disconnected ->
+                                "The Bluetooth connection to the scooter was lost."
+                            else -> "Timed out connecting to the scooter over BLE. Move closer " +
+                                "and try again."
+                        },
+                    ),
+                    retryable = true,
                 )
             }
             val discovering = try {
-                gatt.discoverServices()
+                link.discoverServices()
             } catch (error: SecurityException) {
-                return failed(PERMISSION_MESSAGE)
+                return AttemptOutcome(failed(PERMISSION_MESSAGE), retryable = false)
             }
             if (!discovering) {
-                return failed("Service discovery could not start on the scooter connection.")
+                return AttemptOutcome(
+                    failed("Service discovery could not start on the scooter connection."),
+                    retryable = true,
+                )
             }
             val discovered =
                 withTimeoutOrNull(DISCOVER_TIMEOUT_MS) { session.awaitDiscovered() }
             if (discovered != true) {
-                return failed(
-                    if (session.disconnected) {
-                        "The Bluetooth connection to the scooter was lost."
-                    } else {
-                        "Timed out discovering the scooter's BLE services."
-                    },
+                return AttemptOutcome(
+                    failed(
+                        if (session.disconnected) {
+                            "The Bluetooth connection to the scooter was lost."
+                        } else {
+                            "Timed out discovering the scooter's BLE services."
+                        },
+                    ),
+                    retryable = true,
                 )
             }
 
             // --- MTU: the 33-byte command write needs more than the default 23.
-            val negotiatedMtu = withTimeoutOrNull(MTU_TIMEOUT_MS) {
-                session.awaitMtu(gatt)
+            var negotiatedMtu = withTimeoutOrNull(MTU_TIMEOUT_MS) { session.awaitMtu(link) }
+            if (negotiatedMtu == null || negotiatedMtu <= 0) {
+                AppLog.w(TAG, "BLE unlock: MTU request did not complete; retrying once")
+                negotiatedMtu = withTimeoutOrNull(MTU_TIMEOUT_MS) {
+                    session.awaitMtu(link, reset = true)
+                }
             }
             if (negotiatedMtu != null && negotiatedMtu > 0) {
                 AppLog.i(TAG, "BLE unlock: negotiated MTU $negotiatedMtu")
@@ -254,27 +349,42 @@ class BleUnlockClient(context: Context) {
 
             // --- Challenge -> proof -> command -> status ---------------------
             _state.value = BleUnlockProgress.Authenticating
-            val service = gatt.getService(BleUnlockProtocol.GATT_SERVICE_UUID)
-                ?: return failed(
-                    "The scooter's BLE unlock service was not found. Its connection-unlock " +
-                        "toggle may be off.",
+            val service = link.getService(BleUnlockProtocol.GATT_SERVICE_UUID)
+                ?: return AttemptOutcome(
+                    failed(
+                        "The scooter's BLE unlock service was not found. Its connection-unlock " +
+                            "toggle may be off.",
+                    ),
+                    retryable = true,
                 )
             val challengeChar =
                 service.getCharacteristic(BleUnlockProtocol.CHALLENGE_UUID)
-                    ?: return failed("The scooter is missing its BLE challenge characteristic.")
+                    ?: return AttemptOutcome(
+                        failed("The scooter is missing its BLE challenge characteristic."),
+                        retryable = true,
+                    )
             val commandChar = service.getCharacteristic(BleUnlockProtocol.COMMAND_UUID)
-                ?: return failed("The scooter is missing its BLE command characteristic.")
+                ?: return AttemptOutcome(
+                    failed("The scooter is missing its BLE command characteristic."),
+                    retryable = true,
+                )
             val statusChar = service.getCharacteristic(BleUnlockProtocol.STATUS_UUID)
-                ?: return failed("The scooter is missing its BLE status characteristic.")
+                ?: return AttemptOutcome(
+                    failed("The scooter is missing its BLE status characteristic."),
+                    retryable = true,
+                )
 
             // Latest read wins on the scooter: read once, then write promptly.
             val nonce = withTimeoutOrNull(READ_TIMEOUT_MS) {
-                session.awaitRead(gatt, challengeChar)
-            } ?: return failed(readFailureMessage(session))
+                session.awaitRead(link, challengeChar)
+            } ?: return AttemptOutcome(failed(readFailureMessage(session)), retryable = true)
             if (nonce.size != BleUnlockAuth.NONCE_BYTES) {
-                return failed(
-                    "The scooter sent an unexpected challenge (expected " +
-                        "${BleUnlockAuth.NONCE_BYTES} bytes, got ${nonce.size}).",
+                return AttemptOutcome(
+                    failed(
+                        "The scooter sent an unexpected challenge (expected " +
+                            "${BleUnlockAuth.NONCE_BYTES} bytes, got ${nonce.size}).",
+                    ),
+                    retryable = true,
                 )
             }
 
@@ -289,19 +399,25 @@ class BleUnlockClient(context: Context) {
             )
             try {
                 val writeStatus = withTimeoutOrNull(WRITE_TIMEOUT_MS) {
-                    session.awaitWrite(gatt, commandChar, payload)
-                } ?: return failed(
-                    if (session.disconnected) {
-                        "The Bluetooth connection to the scooter was lost."
-                    } else {
-                        "Timed out sending the $action request to the scooter."
-                    },
+                    session.awaitWrite(link, commandChar, payload)
+                } ?: return AttemptOutcome(
+                    failed(
+                        if (session.disconnected) {
+                            "The Bluetooth connection to the scooter was lost."
+                        } else {
+                            "Timed out sending the $action request to the scooter."
+                        },
+                    ),
+                    retryable = true,
                 )
                 if (writeStatus != BluetoothGatt.GATT_SUCCESS) {
-                    return failed(
-                        "Sending the unlock request failed (Bluetooth status $writeStatus). " +
-                            "The 33-byte write needs an MTU of at least 36; the scooter may " +
-                            "have negotiated a smaller one.",
+                    return AttemptOutcome(
+                        failed(
+                            "Sending the unlock request failed (Bluetooth status $writeStatus). " +
+                                "The 33-byte write needs an MTU of at least 36; the scooter may " +
+                                "have negotiated a smaller one.",
+                        ),
+                        retryable = true,
                     )
                 }
             } finally {
@@ -312,14 +428,18 @@ class BleUnlockClient(context: Context) {
             // The status characteristic already holds the result code by the
             // time the write response arrives (the scooter updates it first).
             val statusBytes = withTimeoutOrNull(READ_TIMEOUT_MS) {
-                session.awaitRead(gatt, statusChar)
-            } ?: return failed(
-                "The unlock request was sent, but the scooter did not return a readable " +
-                    "result (protocol error).",
+                session.awaitRead(link, statusChar)
+            } ?: return AttemptOutcome(
+                failed(
+                    "The unlock request was sent, but the scooter did not return a readable " +
+                        "result (protocol error).",
+                ),
+                retryable = true,
             )
             if (statusBytes.isEmpty()) {
-                return failed(
-                    "The scooter returned an empty unlock result (protocol error).",
+                return AttemptOutcome(
+                    failed("The scooter returned an empty unlock result (protocol error)."),
+                    retryable = true,
                 )
             }
             val code = statusBytes[0].toInt() and 0xff
@@ -333,27 +453,27 @@ class BleUnlockClient(context: Context) {
                 // through to Failed below, like every other rejection.
                 val done = BleUnlockProgress.Done(message, code)
                 _state.value = done
-                done
+                AttemptOutcome(done, retryable = false)
             } else {
-                failed(message)
+                // The scooter answered: a rejection is final (never retry an
+                // auth failure against the rate limiter/lockout).
+                AttemptOutcome(failed(message), retryable = false)
             }
         } catch (error: CancellationException) {
-            _state.value = BleUnlockProgress.Idle
             throw error
         } catch (error: Exception) {
             AppLog.w(TAG, "BLE unlock: unexpected failure: ${error.message}")
-            return failed("BLE unlock failed unexpectedly. See the app log for details.")
+            return AttemptOutcome(
+                failed("BLE unlock failed unexpectedly. See the app log for details."),
+                retryable = false,
+            )
         } finally {
-            secret.fill(0)
-            if (scanCallback != null && scanner != null) {
-                stopScanQuietly(scanner, scanCallback)
-            }
+            if (scanCallback != null) stopScanQuietly(scanner, scanCallback)
             ops?.failPending()
             gatt?.let { link ->
                 runCatching { link.disconnect() }
                 runCatching { link.close() }
             }
-            synchronized(this) { running = false }
         }
     }
 
@@ -546,7 +666,8 @@ class BleUnlockClient(context: Context) {
             }
         }
 
-        suspend fun awaitMtu(gatt: BluetoothGatt): Int {
+        suspend fun awaitMtu(gatt: BluetoothGatt, reset: Boolean = false): Int {
+            if (reset) mtuResult = null
             mtuResult?.let { return it }
             return suspendCancellableCoroutine { cont ->
                 mtuCont = cont
@@ -643,6 +764,12 @@ class BleUnlockClient(context: Context) {
         const val MTU_TIMEOUT_MS = 5_000L
         const val READ_TIMEOUT_MS = 10_000L
         const val WRITE_TIMEOUT_MS = 10_000L
+
+        /** Transport-failure retries per unlock request (scooter rejections are never retried). */
+        const val MAX_ATTEMPTS = 3
+
+        /** Backoff before attempt 2 / attempt 3 (gives a stuck BLE stack time to clear). */
+        const val RETRY_BACKOFF_MS = 600L
 
         const val PERMISSION_MESSAGE =
             "Bluetooth permission is missing — grant the Bluetooth permission to use BLE unlock."

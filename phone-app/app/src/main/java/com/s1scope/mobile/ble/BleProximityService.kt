@@ -84,8 +84,10 @@ object BleProximityStatus {
  * advertisement is started every [RESTART_INTERVAL_MS] (15 s): that limits
  * how long any single captured advertisement stays replayable to seconds,
  * while the scooter accepts any strictly increasing counter, so the
- * frequent restarts cost nothing. Low-power / medium-TX settings keep the
- * battery cost modest.
+ * frequent restarts cost nothing. The advertiser runs in low-latency mode
+ * (~100 ms interval) so the scooter's 3-sample dwell completes in about a
+ * second instead of 10-15 s; medium TX keeps range sensible. The service
+ * only runs while the user has proximity advertising switched on.
  *
  * The service stops itself cleanly when the toggle is turned off, when no
  * valid secret is saved any more, or when advertising cannot start
@@ -260,7 +262,7 @@ class BleProximityService : Service() {
         // service data (counter BE64 || 12-byte token) fit legacy
         // advertising, which every phone supports.
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(false)
             .build()
