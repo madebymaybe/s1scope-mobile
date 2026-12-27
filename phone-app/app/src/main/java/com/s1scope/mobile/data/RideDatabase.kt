@@ -502,6 +502,14 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         readableDatabase.rawQuery(SyncSchema.SQL_SYNCED_RECORD_COUNT, arrayOf(scooterIdHex))
             .use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
 
+    override fun syncedRecordSequenceAt(scooterIdHex: String, offset: Int): Long? {
+        if (offset < 0) return null
+        return readableDatabase.rawQuery(
+            SyncSchema.SQL_SYNCED_SEQUENCE_AT,
+            arrayOf(scooterIdHex, offset.toString()),
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else null }
+    }
+
     /**
      * Ascending, cursor-based page of one scooter's synced records. The detail
      * screen streams pages with [SyncedHistoryPaging] so a large backlog is

@@ -504,4 +504,18 @@ object SyncedHistoryPaging {
 
     /** Cursor for the next ascending page, or null for an empty one. */
     fun nextAfter(page: List<SyncedSample>): Long? = page.lastOrNull()?.sequence
+
+    /**
+     * Cursor to start a capped detail read at, so a backlog larger than
+     * [maxRecords] shows the **newest** records instead of the oldest:
+     * `Long.MIN_VALUE` (read from the start) when the whole backlog fits or
+     * the starting sequence is unknown, otherwise one before
+     * [firstNewestSequence] (the sequence at ascending offset
+     * `total - maxRecords`).
+     */
+    fun windowStartAfter(total: Int, maxRecords: Int, firstNewestSequence: Long?): Long {
+        if (total <= maxRecords) return Long.MIN_VALUE
+        val first = firstNewestSequence ?: return Long.MIN_VALUE
+        return if (first == Long.MIN_VALUE) Long.MIN_VALUE else first - 1
+    }
 }

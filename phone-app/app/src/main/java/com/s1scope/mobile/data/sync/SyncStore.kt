@@ -28,6 +28,13 @@ interface SyncStore {
     fun syncedRecordCount(scooterIdHex: String): Int
 
     /**
+     * Sequence of the [offset]-th stored record of one scooter in ascending
+     * sequence order (0-based), or null when fewer records exist. Lets a
+     * capped history read start at the newest window instead of the oldest.
+     */
+    fun syncedRecordSequenceAt(scooterIdHex: String, offset: Int): Long?
+
+    /**
      * One ascending page of a scooter's records after [afterSequence], for the
      * history detail. Callers page with the last returned sequence so a large
      * backlog never becomes one huge list.
@@ -59,6 +66,9 @@ class SyncRepository(private val store: SyncStore) : SyncStore by store {
 
     suspend fun recordCountOnIo(scooterIdHex: String): Int =
         withContext(Dispatchers.IO) { store.syncedRecordCount(scooterIdHex) }
+
+    suspend fun sequenceAtOnIo(scooterIdHex: String, offset: Int): Long? =
+        withContext(Dispatchers.IO) { store.syncedRecordSequenceAt(scooterIdHex, offset) }
 
     suspend fun recordsOnIo(
         scooterIdHex: String,

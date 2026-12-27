@@ -186,8 +186,9 @@ private fun SyncedDetailHeader(viewModel: AppViewModel) {
             )
             if (viewModel.syncedDetailTruncated) {
                 Text(
-                    "Showing the first ${viewModel.syncedDetailLoadedRecords} of " +
-                        "${viewModel.syncedDetailTotalRecords} records.",
+                    "Showing the most recent ${viewModel.syncedDetailLoadedRecords} of " +
+                        "${viewModel.syncedDetailTotalRecords} records; older records are " +
+                        "not loaded.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )

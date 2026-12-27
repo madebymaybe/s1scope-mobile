@@ -79,6 +79,15 @@ class InMemorySyncStore(
     override fun syncedRecordCount(scooterIdHex: String): Int =
         records.values.count { Hex.encode(it.scooterId).equals(scooterIdHex, ignoreCase = true) }
 
+    override fun syncedRecordSequenceAt(scooterIdHex: String, offset: Int): Long? {
+        if (offset < 0) return null
+        return records.values
+            .filter { Hex.encode(it.scooterId).equals(scooterIdHex, ignoreCase = true) }
+            .map { it.sequence }
+            .sorted()
+            .getOrNull(offset)
+    }
+
     override fun syncedRecords(
         scooterIdHex: String,
         afterSequence: Long,

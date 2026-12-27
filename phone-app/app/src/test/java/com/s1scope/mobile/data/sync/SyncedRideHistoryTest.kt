@@ -776,4 +776,17 @@ class SyncedRideHistoryTest {
         assertEquals(9L, SyncedHistoryPaging.nextAfter(page))
         assertNull(SyncedHistoryPaging.nextAfter(emptyList()))
     }
+
+    @Test
+    fun `a backlog over the cap starts at the newest window`() {
+        val max = SyncedHistoryPaging.MAX_RECORDS
+        // Whole backlog fits: read from the beginning.
+        assertEquals(Long.MIN_VALUE, SyncedHistoryPaging.windowStartAfter(total = max, maxRecords = max, firstNewestSequence = 1L))
+        assertEquals(Long.MIN_VALUE, SyncedHistoryPaging.windowStartAfter(total = 5, maxRecords = max, firstNewestSequence = null))
+        // 129000 records, cap 100000: skip the oldest 29000, whose first
+        // stored sequence is 29001 -> cursor 29000 so it is included.
+        assertEquals(29_000L, SyncedHistoryPaging.windowStartAfter(total = max + 29_000, maxRecords = max, firstNewestSequence = 29_001L))
+        // Unknown starting sequence falls back safely to the beginning.
+        assertEquals(Long.MIN_VALUE, SyncedHistoryPaging.windowStartAfter(total = max + 1, maxRecords = max, firstNewestSequence = null))
+    }
 }

@@ -2116,7 +2116,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 packCapacityWh = packCapacityWh,
                 gaps = gaps,
             )
-            var after = Long.MIN_VALUE
+            // A backlog larger than the detail cap shows the newest window:
+            // start at the (total - MAX_RECORDS)-th stored record instead of
+            // loading only the oldest 100k (which hid everything newer).
+            val skipped = (total - SyncedHistoryPaging.MAX_RECORDS).coerceAtLeast(0)
+            val firstNewestSequence = if (skipped > 0) {
+                syncRepository.sequenceAtOnIo(summary.scooterIdHex, skipped)
+            } else {
+                null
+            }
+            var after = SyncedHistoryPaging.windowStartAfter(
+                total = total,
+                maxRecords = SyncedHistoryPaging.MAX_RECORDS,
+                firstNewestSequence = firstNewestSequence,
+            )
             var loaded = 0
             while (loaded < SyncedHistoryPaging.MAX_RECORDS) {
                 val limit = minOf(

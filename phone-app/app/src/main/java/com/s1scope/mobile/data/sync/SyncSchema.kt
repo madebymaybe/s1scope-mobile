@@ -209,6 +209,15 @@ object SyncSchema {
         "SELECT COUNT(*) FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ?"
 
     /**
+     * Sequence of the record at a 0-based offset in ascending sequence order,
+     * or no row when the offset is past the end. The history detail uses it to
+     * start a capped read at the newest window instead of the oldest.
+     */
+    const val SQL_SYNCED_SEQUENCE_AT =
+        "SELECT $COL_SEQUENCE FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ? " +
+            "ORDER BY $COL_SEQUENCE ASC LIMIT 1 OFFSET ?"
+
+    /**
      * One ascending page of a scooter's records for the detail screen. The
      * cursor is the last sequence of the previous page, so a large backlog is
      * streamed instead of materialised at once.
