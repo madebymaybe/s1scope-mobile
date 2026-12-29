@@ -420,8 +420,12 @@ class ScooterApi(
             .put("sync_enabled", syncEnabled)
             .put("local_sync_enabled", localSyncEnabled)
             // This app understands BatchEnvelope v2 (encrypted batches) and
-            // encrypted live frames; the node switches to them once told.
+            // encrypted live frames, and its Android build ships the native
+            // libsodium/JNA libraries needed to decrypt them. The node only
+            // switches to encrypted payloads when envelope_v2_native is true,
+            // so builds up to 0.2.2 keep receiving the legacy envelope.
             .put("envelope_v2", true)
+            .put("envelope_v2_native", true)
             .toString()
         return when (
             val response = execute(

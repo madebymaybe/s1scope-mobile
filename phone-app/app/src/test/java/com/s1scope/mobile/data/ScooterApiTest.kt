@@ -192,6 +192,7 @@ class ScooterApiTest {
         assertEquals(true, sent.getBoolean("sync_enabled"))
         assertEquals(true, sent.getBoolean("local_sync_enabled"))
         assertEquals(true, sent.getBoolean("envelope_v2"))
+        assertEquals(true, sent.getBoolean("envelope_v2_native"))
     }
 
     @Test

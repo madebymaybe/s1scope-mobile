@@ -32,8 +32,8 @@ android {
         applicationId = "com.s1scope.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.2.2"
+        versionCode = 10
+        versionName = "0.2.3"
     }
 
     buildFeatures {
@@ -97,7 +97,17 @@ dependencies {
     // 2026.09.00 (Compose 1.12.1) is the newest BOM that builds against the
     // installed android-37.0 platform; 1.13.x requires compileSdk 37.1.
     // Shared record schema / dev envelope, substituted from the ../protocol included build.
-    implementation("com.olaha:OlaCompanionProtocol")
+    // lazysodium-java supplies the JNA bindings (same API on Android); its
+    // desktop JNA jar is excluded below in favour of JNA's Android AAR
+    // (libjnidispatch.so per ABI). libsodium itself is packaged as a JNI lib in
+    // app/src/main/jniLibs so SodiumJava's system-library load finds it.
+    implementation("com.olaha:OlaCompanionProtocol") {
+        exclude(group = "net.java.dev.jna", module = "jna")
+    }
+    implementation("net.java.dev.jna:jna:5.12.1@aar") { isTransitive = false }
+    // JVM unit tests run on the host and need the desktop JNA jar (with its
+    // native dispatch library); the Android AAR only carries Android ABIs.
+    testImplementation("net.java.dev.jna:jna:5.12.1") { isTransitive = false }
 
     // Relay sync: sync.proto stubs (lite runtime) and the OkHttp gRPC transport.
     implementation("com.google.protobuf:protobuf-javalite:$protobufVersion")
