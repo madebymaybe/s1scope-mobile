@@ -218,6 +218,17 @@ object SyncSchema {
             "ORDER BY $COL_SEQUENCE ASC LIMIT 1 OFFSET ?"
 
     /**
+     * The most recently stored synced record across all scooters (by phone
+     * receipt time), used as the last-resort home-screen fallback when no
+     * live, stream or persisted last-known state exists.
+     */
+    const val SQL_LATEST_SYNCED_RECORD =
+        "SELECT $COL_SCOOTER_ID, $COL_SEQUENCE, wall_ms, speed_kmh, battery_percent, " +
+            "pack_voltage, odometer_km, latitude_deg, longitude_deg, battery_current_a, " +
+            "charging_current_a, charging_voltage_v, pack_temperature_c, received_at " +
+            "FROM $TABLE_RECORDS ORDER BY received_at DESC, $COL_SEQUENCE DESC LIMIT 1"
+
+    /**
      * One ascending page of a scooter's records for the detail screen. The
      * cursor is the last sequence of the previous page, so a large backlog is
      * streamed instead of materialised at once.

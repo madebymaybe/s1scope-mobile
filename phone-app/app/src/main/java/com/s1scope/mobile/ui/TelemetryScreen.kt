@@ -124,14 +124,36 @@ fun TelemetryScreen(
                 lastPollAtMillis = lastPollAt,
                 liveReceivedAtMillis = liveTelemetry?.receivedAtMillis,
             )
+            // The controller's state, or the persisted last-known snapshot
+            // restored after a restart / updated by a live frame; when both
+            // exist prefer whichever was observed more recently.
+            val knownState = viewModel.lastKnownState
+            val knownAt = viewModel.lastKnownAt
+            val useKnown = knownState != null &&
+                (viewModel.scooterState == null || (knownAt ?: 0L) > (lastPollAt ?: 0L))
+            val fallbackState = if (useKnown) knownState else viewModel.scooterState
+            val fallbackAt = if (useKnown) knownAt else lastPollAt
             val displayedTelemetry = selectDisplayedTelemetry(
-                lanState = viewModel.scooterState,
-                lanLastPollAtMillis = lastPollAt,
+                lanState = fallbackState,
+                lanLastPollAtMillis = fallbackAt,
                 nowMillis = effectiveNowMillis,
                 liveTelemetry = liveTelemetry,
                 lastPollFailed = viewModel.lastPollFailed,
+                lastSynced = viewModel.lastSyncedTelemetry,
             )
             val state = displayedTelemetry.state
+            // Keep the relative age ("2h ago") of a stale or synced fallback
+            // fresh without introducing a per-second tick for live data.
+            LaunchedEffect(displayedTelemetry.source, displayedTelemetry.observedAtMillis) {
+                if (displayedTelemetry.source == DisplayedTelemetrySource.LAN_LAST_KNOWN ||
+                    displayedTelemetry.source == DisplayedTelemetrySource.LAST_SYNCED
+                ) {
+                    while (true) {
+                        delay(STALE_AGE_REFRESH_MS)
+                        nowMillis = System.currentTimeMillis()
+                    }
+                }
+            }
             val showAdvanced = viewModel.advancedDetailsEnabled
             val visibleFaults = unignoredFaults(
                 state?.faults.orEmpty(),
@@ -194,6 +216,8 @@ fun TelemetryScreen(
                             )
                         }
                     }
+                } else if (displayedTelemetry.source == DisplayedTelemetrySource.LAST_SYNCED) {
+                    item(key = "last_synced") { LastSyncedCard(state) }
                 } else {
                     // remember(state): between polls (e.g. a freshness-only
                     // recomposition, or the Updated-time text changing) the
@@ -541,15 +565,29 @@ private fun ConnectionCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    // Name the displayed source's update time: a live-stream
-                    // sample has no LAN poll time, and showing a stale poll
-                    // (or "–") beside live values would misdescribe them.
-                    // The pill/detail above already says "via relay live".
-                    "Updated " + when (displayedTelemetry.source) {
-                        DisplayedTelemetrySource.LIVE_STREAM ->
-                            displayedTelemetry.liveTelemetry?.receivedAtMillis
-                                ?.let(::formatTime) ?: "–"
-                        else -> viewModel.lastPollAt?.let(::formatTime) ?: "–"
+                    // Name the displayed source's age honestly: live tiers
+                    // show the clock time, stale/synced tiers a relative age
+                    // so an old sample can never read as "Updated just now".
+                    when (displayedTelemetry.source) {
+                        DisplayedTelemetrySource.LAN_LIVE,
+                        DisplayedTelemetrySource.LIVE_STREAM,
+                        -> "Updated " + (
+                            displayedTelemetry.observedAtMillis?.let(::formatTime) ?: "–"
+                        )
+
+                        DisplayedTelemetrySource.LAN_LAST_KNOWN ->
+                            "Last known · " + (
+                                displayedTelemetry.observedAtMillis
+                                    ?.let { formatRelativeAge(nowMillis, it) } ?: "–"
+                            )
+
+                        DisplayedTelemetrySource.LAST_SYNCED ->
+                            "Last synced · " + (
+                                displayedTelemetry.observedAtMillis
+                                    ?.let { formatRelativeAge(nowMillis, it) } ?: "–"
+                            )
+
+                        DisplayedTelemetrySource.NONE -> "Updated –"
                     },
                     style = MaterialTheme.typography.bodySmall
                         .copy(fontFeatureSettings = "tnum"),
@@ -577,6 +615,33 @@ private fun ConnectionCard(
                 }
             }
         }
+    }
+}
+
+/** How often a stale/synced fallback's relative age ("2h ago") is refreshed. */
+private const val STALE_AGE_REFRESH_MS = 30_000L
+
+/**
+ * Home-screen fallback when the only data available is the newest record in
+ * the sync ledger (e.g. after a restart with the scooter asleep and no
+ * persisted last-known snapshot). Shows the values the ledger carries with a
+ * clear "most recent synced record" note instead of pages of placeholders.
+ */
+@Composable
+private fun LastSyncedCard(state: ScooterState) {
+    val rows = remember(state) {
+        lastSyncedItems(state) + locationItems(state, showAdvanced = false)
+    }
+    SectionCard("Last synced record") {
+        SignalList(rows)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Summary of the newest record synced to this phone. It is not live; " +
+                "SOC, location and other values update when the scooter is reachable " +
+                "again.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

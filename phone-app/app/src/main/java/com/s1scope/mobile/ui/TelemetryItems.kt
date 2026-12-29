@@ -93,6 +93,22 @@ fun batteryItems(
     }
 }
 
+/**
+ * Compact summary rows for the "last synced" home fallback (the newest record
+ * in the phone's ledger). Only fields the ledger stores are listed; a value
+ * the ledger does not keep for that record stays the usual placeholder.
+ */
+fun lastSyncedItems(state: ScooterState): List<Pair<String, String>> = buildList {
+    metric("State of charge", state.batteryPercent, " %", 1)
+    metric("Pack voltage", state.packVoltage, " V", 1)
+    metric("Odometer", state.odometerKm, " km", 1)
+    metric("Last speed", state.speedKmh, " km/h", 1)
+    metric("Battery current", state.batteryCurrent, " A", 2)
+    metric("Charging current", state.chargingCurrentA, " A", 2)
+    metric("Charging voltage", state.chargingVoltageV, " V", 1)
+    metric("Pack temperature", state.packTemperatureC, " °C", 1)
+}
+
 fun chargingItems(
     state: ScooterState,
     showAdvanced: Boolean = false,

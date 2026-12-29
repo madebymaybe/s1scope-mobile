@@ -17,6 +17,24 @@ fun formatTime(epochMillis: Long): String =
 fun formatDateTime(epochMillis: Long): String =
     Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).format(dateTimeFormatter())
 
+/**
+ * Coarse age for stale/last-known samples: "just now", "5m ago", "3h ago",
+ * "2d ago". Falls back to "just now" for clock skew (negative age).
+ */
+fun formatRelativeAge(nowMillis: Long, thenMillis: Long): String {
+    val elapsed = (nowMillis - thenMillis).coerceAtLeast(0L)
+    val seconds = elapsed / 1000
+    val minutes = seconds / 60
+    val hours = minutes / 60
+    val days = hours / 24
+    return when {
+        minutes < 1 -> "just now"
+        hours < 1 -> "${minutes}m ago"
+        days < 1 -> "${hours}h ago"
+        else -> "${days}d ago"
+    }
+}
+
 fun formatDuration(startedAt: Long, endedAt: Long?): String {
     if (endedAt == null) return "in progress"
     return formatDurationMs(endedAt - startedAt)

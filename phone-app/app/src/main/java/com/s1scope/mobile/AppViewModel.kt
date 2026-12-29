@@ -20,6 +20,7 @@ import com.s1scope.mobile.data.ChargeSession
 import com.s1scope.mobile.data.ChargeSessionAnalyzer
 import com.s1scope.mobile.data.ConnectionSettings
 import com.s1scope.mobile.data.ConnectionSettingsRules
+import com.s1scope.mobile.data.LastKnownStateStore
 import com.s1scope.mobile.data.NetworkReturnAction
 import com.s1scope.mobile.data.NetworkReturnResumeGate
 import com.s1scope.mobile.data.NetworkReturnSnapshot
@@ -64,9 +65,11 @@ import com.s1scope.mobile.data.sync.SyncedHistoryPaging
 import com.s1scope.mobile.data.sync.SyncedRideGroup
 import com.s1scope.mobile.data.sync.SyncedRideSegmenter
 import com.s1scope.mobile.data.sync.SyncedSummary
+import com.s1scope.mobile.data.sync.toScooterState
 import com.s1scope.mobile.log.AppLog
 import com.s1scope.mobile.log.LogMasking
 import com.s1scope.mobile.ui.ConnectionSyncInputs
+import com.s1scope.mobile.ui.LastSyncedTelemetry
 import com.s1scope.mobile.ui.PresentedTransportTracker
 import com.s1scope.mobile.ui.connectionSyncInputs
 import com.s1scope.mobile.service.RideSessionController
@@ -95,6 +98,7 @@ import kotlinx.coroutines.withContext
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsStore = SettingsStore(application)
+    private val lastKnownStore = LastKnownStateStore(application)
     private val relayIdentity = settingsStore.relayIdentity()
     private val controller = RideSessionController.get(application)
     private val bleUnlockClient = BleUnlockClient(application)
@@ -311,6 +315,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var lastPollFailed by mutableStateOf(false)
         private set
+
+    /**
+     * Last state observed from the scooter (LAN poll or live frame), persisted
+     * across process restarts so the home screen can show values with an
+     * honest age while the scooter is unreachable/asleep.
+     */
+    var lastKnownState by mutableStateOf<ScooterState?>(null)
+        private set
+    var lastKnownAt by mutableStateOf<Long?>(null)
+        private set
+
+    /**
+     * Summary of the newest record in the synced ledger, the last-resort home
+     * fallback when no live, stream or persisted last-known state exists.
+     */
+    var lastSyncedTelemetry by mutableStateOf<LastSyncedTelemetry?>(null)
+        private set
     var activeHost by mutableStateOf("")
         private set
     var activePort by mutableIntStateOf(ConnectionSettingsRules.DEFAULT_PORT)
@@ -495,6 +516,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         portInput = saved.port.toString()
         apiKeyInput = saved.apiKey
 
+        // Restore the persisted last-known state so a cold start while the
+        // scooter is asleep still shows values with an honest age instead of
+        // the waiting card. Only when the controller has no live state yet.
+        if (controller.state.value.scooterState == null) {
+            lastKnownStore.load()?.let { snapshot ->
+                lastKnownState = snapshot.state
+                lastKnownAt = snapshot.savedAtMillis
+            }
+        }
+
         // Landing decision for a configured user: reconnect automatically
         // when a previous session was left enabled. An explicit disconnect
         // persists as recordingEnabled == false (see RideSessionController),
@@ -583,6 +614,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 scooterState = state.scooterState
+                // Persist the last observed state (throttled) for offline and
+                // post-restart display.
+                val observedState = state.scooterState
+                val observedAt = state.lastPollAt
+                if (observedState != null && observedAt != null && !state.lastPollFailed) {
+                    lastKnownState = observedState
+                    lastKnownAt = observedAt
+                    lastKnownStore.saveIfDue(observedState, observedAt)
+                }
                 // Any fresh lock state supersedes the last confirmed BLE
                 // command: drop the hint and follow polling again. (Waiting
                 // for it to *match* left the button offering "Lock" after the
@@ -632,6 +672,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (status.recordsStored > lastStored) {
                     lastStored = status.recordsStored
                     scheduleBatteryHealthRefresh()
+                    refreshLastSyncedTelemetry()
+                }
+            }
+        }
+
+        // A fresh live-stream frame is also something we last knew: persist it
+        // (throttled) so the home screen has values after the stream drops.
+        viewModelScope.launch {
+            relayClient.latestLiveState.collect { live ->
+                if (live != null && live.isFreshAt(System.currentTimeMillis())) {
+                    lastKnownState = live.state
+                    lastKnownAt = live.receivedAtMillis
+                    lastKnownStore.saveIfDue(live.state, live.receivedAtMillis)
                 }
             }
         }
@@ -639,6 +692,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // The home screen shows the estimated SoH row too, so load the
         // estimate at startup instead of waiting for the History screen.
         viewModelScope.launch { refreshBatteryHealthEstimates() }
+        // Last-resort home fallback from the synced ledger.
+        viewModelScope.launch { refreshLastSyncedTelemetry() }
 
         // Network-return resume for live LAN telemetry. Relay sync observes
         // network changes separately (its own Unit stream) and reselects its
@@ -2032,6 +2087,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             syncGaps = syncRepository.gapsOnIo()
             syncedSummaries = syncRepository.summariesOnIo()
+            refreshLastSyncedTelemetry()
         }
     }
 
@@ -2066,6 +2122,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             // counted from everything synced so far (idempotent, no
             // duplicates — see RideDatabase.rebuildBatteryHealthEstimates).
             refreshBatteryHealthEstimates()
+            refreshLastSyncedTelemetry()
             historyLoading = false
         }
     }
@@ -2076,6 +2133,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * the history card. Also refreshes [syncedSummaries] so a post-import
      * refresh cannot leave that list stale.
      */
+    /** Refreshes the newest synced record used as the home-screen fallback. */
+    private suspend fun refreshLastSyncedTelemetry() {
+        val latest = try {
+            syncRepository.latestSyncedSampleOnIo()
+        } catch (error: Exception) {
+            AppLog.w(TAG_CONNECT, "last-synced load failed: ${error.message}")
+            return
+        }
+        lastSyncedTelemetry = latest?.let {
+            LastSyncedTelemetry(state = it.toScooterState(), syncedAtMillis = it.receivedAtMillis)
+        }
+    }
+
     private suspend fun refreshBatteryHealthEstimates() {
         batteryHealthRefreshMutex.withLock {
             rides.rebuildBatteryHealthEstimates()

@@ -140,6 +140,40 @@ class LiveTelemetryPresentationTest {
 
         assertEquals(DisplayedTelemetrySource.LAN_LAST_KNOWN, displayed.source)
         assertEquals(lanState, displayed.state)
+        assertEquals(NOW_MILLIS - 30_000, displayed.observedAtMillis)
+    }
+
+    @Test
+    fun `last synced summary is shown only when no LAN or live state exists`() {
+        val syncedState = ScooterState(batteryPercent = 64.5, packVoltage = 58.2)
+        val synced = LastSyncedTelemetry(state = syncedState, syncedAtMillis = NOW_MILLIS - 7_200_000)
+        val stale = live(
+            sentAtMillis = NOW_MILLIS - 20_000,
+            receivedAtMillis = NOW_MILLIS - 20_000,
+        )
+
+        // No LAN sample and no fresh live frame: the synced summary fills in.
+        val displayed = selectDisplayedTelemetry(
+            lanState = null,
+            lanLastPollAtMillis = null,
+            nowMillis = NOW_MILLIS,
+            liveTelemetry = stale,
+            lastSynced = synced,
+        )
+        assertEquals(DisplayedTelemetrySource.LAST_SYNCED, displayed.source)
+        assertEquals(syncedState, displayed.state)
+        assertEquals(synced.syncedAtMillis, displayed.observedAtMillis)
+
+        // A persisted last-known LAN state still wins over the synced summary.
+        val withKnown = selectDisplayedTelemetry(
+            lanState = lanState,
+            lanLastPollAtMillis = NOW_MILLIS - 7_200_000,
+            nowMillis = NOW_MILLIS,
+            liveTelemetry = null,
+            lastSynced = synced,
+        )
+        assertEquals(DisplayedTelemetrySource.LAN_LAST_KNOWN, withKnown.source)
+        assertEquals(lanState, withKnown.state)
     }
 
     // --- freshness window -------------------------------------------------------

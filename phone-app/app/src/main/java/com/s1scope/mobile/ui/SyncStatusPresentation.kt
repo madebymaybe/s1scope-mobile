@@ -174,9 +174,22 @@ enum class DisplayedTelemetrySource {
     /** The last LAN sample, kept on screen while away even though it is stale. */
     LAN_LAST_KNOWN,
 
+    /**
+     * The newest synced record from the phone's ledger, shown when no LAN,
+     * live-stream or persisted last-known state exists. Summary values only,
+     * labelled "Last synced · …".
+     */
+    LAST_SYNCED,
+
     /** Nothing to show yet: no LAN sample and no fresh live-stream sample. */
     NONE,
 }
+
+/** The newest synced record presented as a fallback home-screen state. */
+data class LastSyncedTelemetry(
+    val state: ScooterState,
+    val syncedAtMillis: Long,
+)
 
 /**
  * The state the home screen should render, with its source.
@@ -189,6 +202,12 @@ data class DisplayedTelemetry(
     val state: ScooterState?,
     val source: DisplayedTelemetrySource,
     val liveTelemetry: LiveTelemetryState? = null,
+    /**
+     * When the displayed sample was observed: poll time for LAN tiers,
+     * receipt time for a live stream, or the record's receipt time for
+     * [DisplayedTelemetrySource.LAST_SYNCED]. Null when nothing is shown.
+     */
+    val observedAtMillis: Long? = null,
 )
 
 /**
@@ -199,14 +218,18 @@ data class DisplayedTelemetry(
  * 2. else a **fresh live-stream** sample ([LiveTelemetryState.isFreshAt],
  *    the 15s window over receive time and, when sane, sending time) is
  *    shown, location included;
- * 3. else the **last-known LAN** sample, however old, exactly as the away
+ * 3. else the **last-known LAN** sample (the controller's, or the persisted
+ *    snapshot restored after a restart), however old, exactly as the away
  *    state has always shown it;
- * 4. else nothing ([DisplayedTelemetrySource.NONE], the waiting card).
+ * 4. else the **last synced** record summary from the phone's ledger
+ *    ([LastSyncedTelemetry]), so a fresh install or cleared state still shows
+ *    SOC/location/odometer with an honest age;
+ * 5. else nothing ([DisplayedTelemetrySource.NONE], the waiting card).
  *
  * Pure (no Compose, no clock reads) so the precedence matrix — LAN over
  * live-stream, stale live-stream ignored — is unit-testable on the JVM.
  * A live-stream sample that has aged past its window falls through to
- * tier 3/4 here even though [RelaySyncClient.latestLiveState] still holds
+ * tier 3/4/5 here even though [RelaySyncClient.latestLiveState] still holds
  * it until the next frame replaces it.
  */
 fun selectDisplayedTelemetry(
@@ -215,6 +238,7 @@ fun selectDisplayedTelemetry(
     nowMillis: Long,
     liveTelemetry: LiveTelemetryState?,
     lastPollFailed: Boolean = false,
+    lastSynced: LastSyncedTelemetry? = null,
 ): DisplayedTelemetry {
     val lanFresh = hasFreshLiveSample(
         hasScooterSample = lanState != null,
@@ -223,20 +247,35 @@ fun selectDisplayedTelemetry(
         lastPollFailed = lastPollFailed,
     )
     if (lanFresh) {
-        return DisplayedTelemetry(lanState, DisplayedTelemetrySource.LAN_LIVE)
+        return DisplayedTelemetry(
+            lanState,
+            DisplayedTelemetrySource.LAN_LIVE,
+            observedAtMillis = lanLastPollAtMillis,
+        )
     }
     if (liveTelemetry != null && liveTelemetry.isFreshAt(nowMillis)) {
         return DisplayedTelemetry(
             state = liveTelemetry.state,
             source = DisplayedTelemetrySource.LIVE_STREAM,
             liveTelemetry = liveTelemetry,
+            observedAtMillis = liveTelemetry.receivedAtMillis,
         )
     }
-    return if (lanState != null) {
-        DisplayedTelemetry(lanState, DisplayedTelemetrySource.LAN_LAST_KNOWN)
-    } else {
-        DisplayedTelemetry(null, DisplayedTelemetrySource.NONE)
+    if (lanState != null) {
+        return DisplayedTelemetry(
+            lanState,
+            DisplayedTelemetrySource.LAN_LAST_KNOWN,
+            observedAtMillis = lanLastPollAtMillis,
+        )
     }
+    if (lastSynced != null) {
+        return DisplayedTelemetry(
+            state = lastSynced.state,
+            source = DisplayedTelemetrySource.LAST_SYNCED,
+            observedAtMillis = lastSynced.syncedAtMillis,
+        )
+    }
+    return DisplayedTelemetry(null, DisplayedTelemetrySource.NONE)
 }
 
 /**

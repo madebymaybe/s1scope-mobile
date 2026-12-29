@@ -1,5 +1,6 @@
 package com.s1scope.mobile.data.sync
 
+import com.s1scope.mobile.data.ScooterState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -45,6 +46,13 @@ interface SyncStore {
         limit: Int = DEFAULT_PAGE_SIZE,
     ): List<SyncedSample>
 
+    /**
+     * The most recently stored synced record across all scooters (by phone
+     * receipt time), or null when nothing is stored. Used as the home-screen
+     * "last synced" fallback when no live or last-known state is available.
+     */
+    fun latestSyncedSample(): LatestSyncedSample?
+
     companion object {
         const val MAX_GAPS = 100
 
@@ -76,4 +84,37 @@ class SyncRepository(private val store: SyncStore) : SyncStore by store {
         limit: Int,
     ): List<SyncedSample> =
         withContext(Dispatchers.IO) { store.syncedRecords(scooterIdHex, afterSequence, limit) }
+
+    suspend fun latestSyncedSampleOnIo(): LatestSyncedSample? =
+        withContext(Dispatchers.IO) { store.latestSyncedSample() }
 }
+
+/**
+ * One synced record plus the phone wall-clock time it was stored
+ * (`received_at`), which is what the home screen ages in "Last synced · …".
+ */
+data class LatestSyncedSample(
+    val scooterIdHex: String,
+    val sample: SyncedSample,
+    val receivedAtMillis: Long,
+)
+
+/**
+ * Presentation snapshot of the newest synced record: only the fields the
+ * ledger stores are populated (plus the GPS pair), so the home screen can
+ * show SOC, voltage, odometer, temperatures and location without a live
+ * connection. Fields the ledger does not keep stay null.
+ */
+fun LatestSyncedSample.toScooterState(): ScooterState =
+    ScooterState(
+        batteryPercent = sample.batteryPercent,
+        batteryCurrent = sample.batteryCurrentA,
+        chargingCurrentA = sample.chargingCurrentA,
+        chargingVoltageV = sample.chargingVoltageV,
+        speedKmh = sample.speedKmh,
+        packVoltage = sample.packVoltage,
+        packTemperatureC = sample.packTemperatureC,
+        odometerKm = sample.odometerKm,
+        latitude = sample.latitudeDeg,
+        longitude = sample.longitudeDeg,
+    )

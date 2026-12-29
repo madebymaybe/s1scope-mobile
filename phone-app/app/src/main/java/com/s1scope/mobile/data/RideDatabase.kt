@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.s1scope.mobile.data.sync.BatchStoreResult
 import com.s1scope.mobile.data.sync.ContiguousWatermark
 import com.s1scope.mobile.data.sync.Hex
+import com.s1scope.mobile.data.sync.LatestSyncedSample
 import com.s1scope.mobile.data.sync.ScooterWatermark
 import com.s1scope.mobile.data.sync.SyncGap
 import com.s1scope.mobile.data.sync.SyncSchema
@@ -501,6 +502,34 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
     override fun syncedRecordCount(scooterIdHex: String): Int =
         readableDatabase.rawQuery(SyncSchema.SQL_SYNCED_RECORD_COUNT, arrayOf(scooterIdHex))
             .use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+
+    override fun latestSyncedSample(): LatestSyncedSample? =
+        readableDatabase.rawQuery(SyncSchema.SQL_LATEST_SYNCED_RECORD, null).use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            // Same pair revalidation as syncedRecords.
+            val (latitudeDeg, longitudeDeg) = RideTrail.sanitizedPair(
+                cursor.doubleOrNull("latitude_deg"),
+                cursor.doubleOrNull("longitude_deg"),
+            )
+            LatestSyncedSample(
+                scooterIdHex = cursor.getString(0),
+                sample = SyncedSample(
+                    sequence = cursor.getLong(1),
+                    recordedAt = cursor.getLong(2),
+                    speedKmh = cursor.doubleOrNull("speed_kmh"),
+                    batteryPercent = cursor.doubleOrNull("battery_percent"),
+                    packVoltage = cursor.doubleOrNull("pack_voltage"),
+                    odometerKm = cursor.doubleOrNull("odometer_km"),
+                    latitudeDeg = latitudeDeg,
+                    longitudeDeg = longitudeDeg,
+                    batteryCurrentA = cursor.doubleOrNull("battery_current_a"),
+                    chargingCurrentA = cursor.doubleOrNull("charging_current_a"),
+                    chargingVoltageV = cursor.doubleOrNull("charging_voltage_v"),
+                    packTemperatureC = cursor.doubleOrNull("pack_temperature_c"),
+                ),
+                receivedAtMillis = cursor.getLong(13),
+            )
+        }
 
     override fun syncedRecordSequenceAt(scooterIdHex: String, offset: Int): Long? {
         if (offset < 0) return null

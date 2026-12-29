@@ -11,8 +11,11 @@ import com.s1scope.mobile.data.RideTrail
 class InMemorySyncStore(
     /** Shared with the fake relay so ack-after-store ordering is observable. */
     val events: MutableList<String> = mutableListOf(),
+    /** Clock for the `received_at` receipt time the latest-synced query uses. */
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : SyncStore {
     private val records = LinkedHashMap<String, SyncedRecord>()
+    private val receivedAt = HashMap<String, Long>()
     private val watermarks = HashMap<String, Long>()
     private val gapRows = LinkedHashMap<String, SyncGap>()
 
@@ -34,7 +37,10 @@ class InMemorySyncStore(
         for (record in records) {
             val hex = Hex.encode(record.scooterId)
             val key = "$hex:${record.sequence}"
-            if (this.records.putIfAbsent(key, record) == null) inserted++
+            if (this.records.putIfAbsent(key, record) == null) {
+                inserted++
+                receivedAt[key] = clock()
+            }
             scooters.putIfAbsent(hex, record.scooterId)
         }
         val result = scooters.map { (hex, id) ->
@@ -100,25 +106,41 @@ class InMemorySyncStore(
             }
             .sortedBy { it.sequence }
             .take(limit)
-            .map {
-                // Mirrors the Android ledger: coordinates re-validated as a pair on read.
-                val (latitudeDeg, longitudeDeg) =
-                    RideTrail.sanitizedPair(it.latitudeDeg, it.longitudeDeg)
-                SyncedSample(
-                    sequence = it.sequence,
-                    recordedAt = it.wallClockMillis,
-                    speedKmh = it.speedKmh,
-                    batteryPercent = it.batteryPercent,
-                    packVoltage = it.packVoltage,
-                    odometerKm = it.odometerKm,
-                    latitudeDeg = latitudeDeg,
-                    longitudeDeg = longitudeDeg,
-                    batteryCurrentA = it.batteryCurrentA,
-                    chargingCurrentA = it.chargingCurrentA,
-                    chargingVoltageV = it.chargingVoltageV,
-                    packTemperatureC = it.packTemperatureC,
-                )
-            }
+            .map { it.toSyncedSample() }
+
+    override fun latestSyncedSample(): LatestSyncedSample? {
+        val key = records.keys.maxWithOrNull(
+            compareBy<String> { receivedAt[it] ?: 0L }.thenBy { key ->
+                records.getValue(key).sequence
+            },
+        ) ?: return null
+        val record = records.getValue(key)
+        return LatestSyncedSample(
+            scooterIdHex = key.substringBefore(':'),
+            sample = record.toSyncedSample(),
+            receivedAtMillis = receivedAt[key] ?: 0L,
+        )
+    }
+
+    // Mirrors the Android ledger: coordinates re-validated as a pair on read.
+    private fun SyncedRecord.toSyncedSample(): SyncedSample {
+        val (latitudeDeg, longitudeDeg) =
+            RideTrail.sanitizedPair(latitudeDeg, longitudeDeg)
+        return SyncedSample(
+            sequence = sequence,
+            recordedAt = wallClockMillis,
+            speedKmh = speedKmh,
+            batteryPercent = batteryPercent,
+            packVoltage = packVoltage,
+            odometerKm = odometerKm,
+            latitudeDeg = latitudeDeg,
+            longitudeDeg = longitudeDeg,
+            batteryCurrentA = batteryCurrentA,
+            chargingCurrentA = chargingCurrentA,
+            chargingVoltageV = chargingVoltageV,
+            packTemperatureC = packTemperatureC,
+        )
+    }
 
     fun storedCount(): Int = records.size
 }
