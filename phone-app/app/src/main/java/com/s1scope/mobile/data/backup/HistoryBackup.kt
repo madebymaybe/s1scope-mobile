@@ -301,7 +301,15 @@ object HistoryBackup {
             for (scooterHex in touchedScooters) {
                 val scooterId = Hex.decode(scooterHex) ?: continue
                 val current = db.readWatermark(database, scooterId)
-                val next = db.advanceWatermark(database, scooterId, current)
+                // Seed from the ledger's oldest record: a restore into a
+                // fresh install starts at the export's first sequence, not 1,
+                // and that missing prefix must not block acks forever.
+                val next = db.advanceWatermark(
+                    database,
+                    scooterId,
+                    current,
+                    seedFromOldestWhenMissing = true,
+                )
                 if (next != current) db.writeWatermark(database, scooterId, next, now)
             }
 

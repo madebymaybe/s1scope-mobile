@@ -34,6 +34,16 @@ class InMemorySyncStore(
         }
         var inserted = 0
         val scooters = LinkedHashMap<String, ByteArray>()
+        // Oldest sequence each scooter already held before this batch.
+        val oldestBefore = records
+            .map { Hex.encode(it.scooterId) }
+            .distinct()
+            .associateWith { hex ->
+                this.records.values
+                    .filter { Hex.encode(it.scooterId) == hex }
+                    .map { it.sequence }
+                    .minOrNull()
+            }
         for (record in records) {
             val hex = Hex.encode(record.scooterId)
             val key = "$hex:${record.sequence}"
@@ -44,10 +54,15 @@ class InMemorySyncStore(
             scooters.putIfAbsent(hex, record.scooterId)
         }
         val result = scooters.map { (hex, id) ->
-            val from = watermarks[hex] ?: 0L
+            val stored = watermarks[hex] ?: 0L
             val sequences = this.records.values
                 .filter { Hex.encode(it.scooterId) == hex }
                 .map { it.sequence }
+            // Mirrors RideDatabase.advanceWatermark: only a ledger that
+            // already held records (a restored history) seeds from its oldest
+            // stored record; a fresh ledger keeps the strict from-1 walk.
+            val seed = if (oldestBefore[hex] != null) sequences.minOrNull() else null
+            val from = ContiguousWatermark.seedFrom(stored, seed)
             val next = ContiguousWatermark.advance(from, sequences)
             if (next != from) watermarks[hex] = next
             ScooterWatermark(id, next)
@@ -140,6 +155,18 @@ class InMemorySyncStore(
             chargingVoltageV = chargingVoltageV,
             packTemperatureC = packTemperatureC,
         )
+    }
+
+    /**
+     * Test seam: makes [records] present as a restored history would be —
+     * stored with no watermark row. The next [recordBatch] exercises the
+     * missing-watermark seeding path.
+     */
+    fun preloadAsRestored(records: List<SyncedRecord>) {
+        for (record in records) {
+            val hex = Hex.encode(record.scooterId)
+            this.records.putIfAbsent("$hex:${record.sequence}", record)
+        }
     }
 
     fun storedCount(): Int = records.size

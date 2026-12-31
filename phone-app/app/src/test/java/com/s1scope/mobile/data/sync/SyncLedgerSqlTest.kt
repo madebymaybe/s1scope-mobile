@@ -257,4 +257,53 @@ class SyncLedgerSqlTest {
         assertTrue(insertGap())
         assertFalse(insertGap())
     }
+
+    @Test
+    fun `a watermarkless restored ledger resumes from its oldest stored sequence`() {
+        val scooter = "ab".repeat(16)
+        for (sequence in 64_589L..64_592L) insertRecord(scooter, sequence)
+
+        // Fresh install after a history restore: records exist, but there is
+        // no sync_watermarks row yet (reads as 0).
+        val oldest = db.prepareStatement(SyncSchema.SQL_MIN_SYNCED_SEQUENCE).use { ps ->
+            ps.setString(1, scooter)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) return@use null
+                val value = rs.getLong(1)
+                if (rs.wasNull()) null else value
+            }
+        }
+        assertEquals(64_589L, oldest)
+
+        val from = ContiguousWatermark.seedFrom(0L, oldest)
+        val sequences = db.prepareStatement(SyncSchema.SQL_SEQUENCES_ABOVE).use { ps ->
+            ps.setString(1, scooter)
+            ps.setLong(2, from)
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.getLong(1)) }
+            }
+        }
+
+        // The restored prefix is a leading gap, not a permanent hole: the
+        // watermark advances so the phone can finally acknowledge.
+        assertEquals(64_592L, ContiguousWatermark.advance(from, sequences))
+    }
+
+    @Test
+    fun `a recorded hole above the seeded start still stops the walk`() {
+        val scooter = "cd".repeat(16)
+        insertRecord(scooter, 100)
+        insertRecord(scooter, 101)
+        insertRecord(scooter, 103) // hole at 102
+
+        val from = ContiguousWatermark.seedFrom(0L, 100L)
+        val sequences = db.prepareStatement(SyncSchema.SQL_SEQUENCES_ABOVE).use { ps ->
+            ps.setString(1, scooter)
+            ps.setLong(2, from)
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.getLong(1)) }
+            }
+        }
+        assertEquals(101L, ContiguousWatermark.advance(from, sequences))
+    }
 }

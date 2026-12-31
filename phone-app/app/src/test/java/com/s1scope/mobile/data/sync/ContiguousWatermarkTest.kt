@@ -43,4 +43,20 @@ class ContiguousWatermarkTest {
         assertEquals(true, walker.offer(4)) // the hole can still be filled
         assertEquals(4, walker.watermark)
     }
+
+    @Test
+    fun `a watermarkless restored ledger seeds from its oldest stored record`() {
+        // Fresh install after a history restore: records begin at 64589, no
+        // watermark row (from == 0). The missing prefix is a leading gap, so
+        // the walk starts at 64588 instead of stopping at 0 forever.
+        assertEquals(64_588L, ContiguousWatermark.seedFrom(0L, 64_589L))
+        assertEquals(64_590L, ContiguousWatermark.advance(64_588L, listOf(64_589L, 64_590L)))
+    }
+
+    @Test
+    fun `seeding never moves an existing watermark backwards`() {
+        assertEquals(64_592L, ContiguousWatermark.seedFrom(64_592L, 64_589L))
+        assertEquals(0L, ContiguousWatermark.seedFrom(0L, 1L))
+        assertEquals(0L, ContiguousWatermark.seedFrom(0L, null))
+    }
 }

@@ -370,6 +370,14 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
         try {
             var inserted = 0
             val scooters = LinkedHashMap<String, ByteArray>()
+            // Oldest record each scooter ALREADY had before this batch. A
+            // restored history (records imported with no watermark row) is
+            // detected by this being non-null, so its missing prefix is a
+            // leading gap and the watermark can start advancing.
+            val oldestBefore = records
+                .map { Hex.encode(it.scooterId) }
+                .distinct()
+                .associateWith { hex -> oldestSyncedSequence(db, hex) }
             for (record in records) {
                 // Sanitised again here (the decoder already sanitises) so a
                 // hand-built SyncedRecord cannot persist a half/invalid fix.
@@ -404,7 +412,12 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             }
             val watermarks = scooters.values.map { scooterId ->
                 val current = readWatermark(db, scooterId)
-                val next = advanceWatermark(db, scooterId, current)
+                val next = advanceWatermark(
+                    db,
+                    scooterId,
+                    current,
+                    seedFromOldestWhenMissing = oldestBefore[Hex.encode(scooterId)] != null,
+                )
                 if (next != current) writeWatermark(db, scooterId, next, now)
                 ScooterWatermark(scooterId, next)
             }
@@ -422,11 +435,41 @@ class RideDatabase(context: Context) : SQLiteOpenHelper(
             if (cursor.moveToFirst()) cursor.getLong(0) else 0L
         }
 
-    internal fun advanceWatermark(db: SQLiteDatabase, scooterId: ByteArray, from: Long): Long {
-        val walker = ContiguousWatermark.Walker(from)
+    /** Oldest stored record sequence for one scooter, or null when empty. */
+    internal fun oldestSyncedSequence(db: SQLiteDatabase, scooterHex: String): Long? =
+        db.rawQuery(
+            SyncSchema.SQL_MIN_SYNCED_SEQUENCE,
+            arrayOf(scooterHex),
+        ).use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+        }
+
+    /**
+     * Advances contiguity for [scooterId] from [from].
+     *
+     * When [seedFromOldestWhenMissing] is true and no watermark exists yet
+     * (`from == 0`), the walk starts one before the ledger's oldest stored
+     * record: a restored history begins at whatever sequence the export
+     * started from (e.g. 64589), and walking from 0 would stop at that
+     * leading gap forever, so the phone would never acknowledge anything.
+     * A normal fresh ledger passes false and keeps the strict from-1 rule.
+     */
+    internal fun advanceWatermark(
+        db: SQLiteDatabase,
+        scooterId: ByteArray,
+        from: Long,
+        seedFromOldestWhenMissing: Boolean = false,
+    ): Long {
+        val scooterHex = Hex.encode(scooterId)
+        val seeded = if (from == 0L && seedFromOldestWhenMissing) {
+            ContiguousWatermark.seedFrom(from, oldestSyncedSequence(db, scooterHex))
+        } else {
+            from
+        }
+        val walker = ContiguousWatermark.Walker(seeded)
         db.rawQuery(
             SyncSchema.SQL_SEQUENCES_ABOVE,
-            arrayOf(Hex.encode(scooterId), from.toString()),
+            arrayOf(scooterHex, seeded.toString()),
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 if (!walker.offer(cursor.getLong(0))) break

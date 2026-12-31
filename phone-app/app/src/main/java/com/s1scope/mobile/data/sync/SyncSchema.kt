@@ -208,6 +208,10 @@ object SyncSchema {
     const val SQL_SYNCED_RECORD_COUNT =
         "SELECT COUNT(*) FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ?"
 
+    /** Oldest stored sequence for one scooter (the ledger's start), or NULL. */
+    const val SQL_MIN_SYNCED_SEQUENCE =
+        "SELECT MIN($COL_SEQUENCE) FROM $TABLE_RECORDS WHERE $COL_SCOOTER_ID = ?"
+
     /**
      * Sequence of the record at a 0-based offset in ascending sequence order,
      * or no row when the offset is past the end. The history detail uses it to
@@ -261,6 +265,26 @@ object SyncSchema {
  * out-of-order input are harmless because the input is treated as a set.
  */
 object ContiguousWatermark {
+    /**
+     * Effective starting watermark when no watermark has been persisted yet
+     * (`from == 0`).
+     *
+     * A phone that restored a history backup starts with records from
+     * wherever the previous install's export began (e.g. sequence 64589),
+     * not from 1. Walking contiguity from 0 would stop at that first "hole"
+     * and leave the watermark at 0 forever, so the phone would never send a
+     * single acknowledgement. The oldest stored record therefore marks the
+     * start of this phone's history: the missing 1..first-1 prefix is a
+     * leading gap, not a hole. An existing watermark (`from > 0`) is never
+     * moved backwards, and a ledger starting at 1 keeps `from = 0`.
+     */
+    fun seedFrom(from: Long, firstStoredSequence: Long?): Long =
+        if (from > 0L || firstStoredSequence == null || firstStoredSequence <= 1L) {
+            from
+        } else {
+            firstStoredSequence - 1L
+        }
+
     fun advance(from: Long, storedSequences: Iterable<Long>): Long {
         val walker = Walker(from)
         val sorted = storedSequences.asSequence().filter { it > from }.distinct().sorted()
